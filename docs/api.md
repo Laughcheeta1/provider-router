@@ -16,10 +16,10 @@ This public identity probe returns installation identity, protocol compatibility
 
 ## GET /v1/connectivity
 
-A lightweight connection check uses the same client-key policy as inference, with no provider request or subscription usage. It returns Router identity, authentication policy, counts of exposed providers/models, and `ready` indicating whether at least one model is exposed. It does not verify upstream account validity; provider errors can still occur during inference. Router advertises `compaction: true` and sets `file_references: true` when the request uses a registered client key.
+A lightweight connection check uses the same client-key policy as inference. It returns Router identity, authentication policy, counts of exposed providers and models, and `ready` indicating whether at least one model is exposed. Router reports native compaction and prompt cache breakpoint support. `file_references` is true when the request uses a registered client key. Upstream account validity is checked during inference.
 
 ```json
-{"name":"provider-router","protocol_version":1,"instance_id":"019a1111-1111-7111-8111-111111111111","version":"0.1.0","authentication_required":false,"ready":true,"providers":1,"models":2}
+{"name":"provider-router","protocol_version":1,"instance_id":"019a1111-1111-7111-8111-111111111111","version":"0.1.0","authentication_required":false,"ready":true,"providers":1,"models":2,"file_references":false,"compaction":true,"prompt_cache_breakpoints":true}
 ```
 
 A browser integration should first ask the user to connect, explain how to approve its own exact origin in Router, and handle local-network permission denial and unavailable services. Browser CORS approval and client API keys are separate controls. Enabling CORS does not disable required-key authentication. Each browser controls access from hosted HTTPS pages to HTTP localhost; use loopback targets and test supported browsers. `GET /health` remains available without a key, but browser origins still need approval. CLI clients without an Origin header remain compatible.
@@ -162,7 +162,7 @@ The native response can include `continuation` with its `connection_id`, selecte
 
 Non-streaming `POST /v1/responses` also returns the continuation under `provider_router.continuation`. An application using this extension can send the complete normalized history as `provider_router_messages` alongside its stateless Responses input.
 
-When `GET /v1/connectivity` advertises `prompt_cache_breakpoints: true`, normalized text blocks in either inference extension may include `prompt_cache_boundary: true`. Router uses the first three eligible marked blocks on OpenRouter Claude with the default five-minute lifetime and automatic caching. Codex and other OpenRouter models receive their ordinary text blocks without these annotations.
+Normalized text blocks in either inference extension may include `prompt_cache_boundary: true`. Router uses the first three eligible marked blocks on OpenRouter Claude with the default five-minute lifetime and automatic caching. Codex and other OpenRouter models receive their ordinary text blocks.
 
 ## Codex Responses compaction
 
