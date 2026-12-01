@@ -115,9 +115,9 @@ The limits apply across all attachments in a request. Router rejects content tha
 
 | Error code | HTTP status | Limit |
 | --- | --- | --- |
-| `FILE_REQUEST_LIMIT` | 413 | Up to five files, 10 MiB per file, and 25 MiB combined before base64 encoding. |
+| `FILE_REQUEST_LIMIT` | 413 | Up to five files, 10 MiB per file, and 50 MB (50,000,000 bytes) combined before base64 encoding. |
 | `FILE_CONTEXT_LIMIT` | 413 | Up to 256 KiB of extracted UTF-8 text including filenames and labels, reduced if the model advertises a smaller context window. Up to 20 images and 12 MiB of encoded image data URLs across the request, and up to 20 pages per PDF. The text cap measures bytes. |
-| `REQUEST_TOO_LARGE` | 413 | Up to 36 MiB for the complete JSON request. |
+| `REQUEST_TOO_LARGE` | 413 | Up to 68 MiB for the complete JSON request. |
 
 PDFs and documents with extracted images require a model that advertises image inputs. Otherwise Router returns `FILE_IMAGES_UNSUPPORTED`. A file whose extension or media type is unsupported returns `FILE_TYPE_UNSUPPORTED`. Empty or unreadable documents return `FILE_UNREADABLE`.
 

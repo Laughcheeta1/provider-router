@@ -4,7 +4,7 @@ mod openai;
 use crate::{
     application::{
         failure::{Failure, Outcome},
-        files::{MAX_UPLOAD_BODY_BYTES, file_key_required, file_uuid},
+        files::{MAX_INFERENCE_BODY_BYTES, MAX_UPLOAD_BODY_BYTES, file_key_required, file_uuid},
         inference::{self, InferenceBackend, InferenceService, exposed},
     },
     domain::State,
@@ -21,7 +21,6 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-const BODY_LIMIT: usize = 36 * 1024 * 1024;
 const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 pub fn router<B: InferenceBackend>(backend: B, shutdown: CancellationToken) -> Router {
     Router::new()
@@ -219,7 +218,7 @@ impl<B: InferenceBackend> Api<B> {
         }
         let bytes = tokio::time::timeout(
             REQUEST_BODY_TIMEOUT,
-            to_bytes(request.into_body(), BODY_LIMIT),
+            to_bytes(request.into_body(), MAX_INFERENCE_BODY_BYTES),
         )
         .await
         .map_err(|_| {

@@ -5,7 +5,9 @@ use crate::{
     application::{
         contracts::{Attachment, Content, Image, Message, Part, Role, has_file},
         failure::{Failure, Outcome},
-        files::{MAX_FILE_BYTES, MAX_REQUEST_FILE_BYTES, MAX_REQUEST_FILES},
+        files::{
+            MAX_FILE_BYTES, MAX_INFERENCE_BODY_BYTES, MAX_REQUEST_FILE_BYTES, MAX_REQUEST_FILES,
+        },
     },
     domain::Model,
 };
@@ -84,7 +86,7 @@ pub(crate) fn worker() -> anyhow::Result<()> {
     let mut bytes = Vec::new();
     io::stdin()
         .lock()
-        .take(38 * MIB as u64)
+        .take((MAX_INFERENCE_BODY_BYTES + 2 * MIB) as u64)
         .read_to_end(&mut bytes)?;
     let job: Job = serde_json::from_slice(&bytes)?;
     let output = match prepare(job.messages, &job.model) {
@@ -268,7 +270,7 @@ fn file_limit() -> Failure {
     Failure::new(
         413,
         "FILE_REQUEST_LIMIT",
-        "Use up to five attachments, 10 MiB each and 25 MiB total.",
+        "Use up to five attachments, 10 MiB each and 50 MB total.",
     )
 }
 fn unsupported_images() -> Failure {
