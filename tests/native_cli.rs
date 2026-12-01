@@ -223,7 +223,6 @@ async fn adds_and_removes_bridge_access_without_restarting_loopback() -> Result<
     assert!(server.0.wait()?.success());
     Ok(())
 }
-#[cfg(target_os = "linux")]
 async fn wait_for_status(profile: &Path, ready: impl Fn(&Value) -> bool) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -236,6 +235,56 @@ async fn wait_for_status(profile: &Path, ready: impl Fn(&Value) -> bool) -> Resu
     })
     .await?
 }
+
+#[tokio::test]
+async fn boot_recovers_when_the_configured_api_port_becomes_available() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let profile = temp.path().join("profile");
+    let reservation = TcpListener::bind(("127.0.0.1", 0))?;
+    let address = reservation.local_addr()?;
+    drop(reservation);
+    cli(
+        &profile,
+        &["network", "set", "--port", &address.port().to_string()],
+    )?;
+    let conflict = TcpListener::bind(address)?;
+    let mut server = Running(
+        Command::new(BIN)
+            .arg("--data-dir")
+            .arg(&profile)
+            .args(["__serve", "boot"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()?,
+    );
+
+    let blocked = wait_for_status(&profile, |status| status["error"].is_string()).await?;
+    assert!(blocked["endpoint"].is_null());
+    drop(conflict);
+
+    let endpoint = format!("http://{address}");
+    let recovered = wait_for_status(&profile, |status| status["endpoint"] == endpoint).await?;
+    assert!(recovered["error"].is_null());
+    assert!(
+        blocked["error"]
+            .as_str()
+            .unwrap()
+            .contains(&address.to_string())
+    );
+    let health = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()?
+        .get(format!("{endpoint}/health"))
+        .send()
+        .await?;
+    assert_eq!(health.status(), 200);
+    cli(&profile, &["stop"])?;
+    assert!(server.0.wait()?.success());
+    Ok(())
+}
+
 #[tokio::test]
 async fn applies_shared_client_and_network_settings_to_the_running_api() -> Result<()> {
     let temp = tempfile::tempdir()?;

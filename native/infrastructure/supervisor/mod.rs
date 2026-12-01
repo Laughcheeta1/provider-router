@@ -383,10 +383,12 @@ async fn serve_generation(
                 if network != settings.network {
                     let rebind = configured_address(&network)? != configured_address(&settings.network)?;
                     network = settings.network;
-                    if rebind || api.is_none() {
-                        if let Some(api) = api.take() { api.stop().await; }
-                        api = replace_api(profile, &network, &control, &proxy, None).await;
+                    if rebind && let Some(api) = api.take() {
+                        api.stop().await;
                     }
+                }
+                if api.is_none() {
+                    api = replace_api(profile, &network, &control, &proxy, None).await;
                 }
                 if let Some(api) = &mut api && refresh_bridge {
                     api.refresh_bridge(&network, &control, &proxy, None).await;
@@ -498,7 +500,7 @@ async fn replace_api(
         Err(error) => {
             *control.status.write().await = Status {
                 endpoint: None,
-                error: Some(error.to_string()),
+                error: Some(format!("{error:#}")),
                 generation: Some(control.generation),
                 ..Status::default()
             };
@@ -518,8 +520,11 @@ fn bind_api(
 ) -> Result<(String, Api)> {
     let listener = match inherited {
         Some(listener) => listener,
-        None => std::net::TcpListener::bind(configured_address(network)?)
-            .context("The API could not bind to its loopback address and port.")?,
+        None => {
+            let address = configured_address(network)?;
+            std::net::TcpListener::bind(address)
+                .with_context(|| format!("Could not bind the Router API to {address}"))?
+        }
     };
     let address = listener.local_addr()?;
     write_discovery(profile, address)?;
