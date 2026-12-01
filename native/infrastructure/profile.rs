@@ -101,11 +101,18 @@ impl Profile {
     ) -> Result<Network> {
         self.update(|state| {
             let network = &mut state.network;
+            let previous_address = network.loopback_authority();
             let previous_bridge_host = network.container_bridge_host;
             change(network);
             network.normalize()?;
             if validate_bridge_host || network.container_bridge_host != previous_bridge_host {
                 super::network::container_bridge_address(network)?;
+            }
+            let address = network.loopback_authority();
+            if address != previous_address {
+                std::net::TcpListener::bind(address.as_str()).with_context(|| {
+                    format!("Could not bind the Router API to {address}. Choose an available port.")
+                })?;
             }
             Ok(network.clone())
         })
@@ -307,6 +314,32 @@ impl SettingsRepository for Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_an_occupied_loopback_port_without_saving_the_change() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let profile = Profile::open(Some(temp.path().join("profile")))?;
+        let original = profile.read()?.network;
+        let occupied = loop {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            if listener.local_addr()?.port() != original.port {
+                break listener;
+            }
+        };
+        let changed = Network {
+            port: occupied.local_addr()?.port(),
+            ..original.clone()
+        };
+
+        let error = profile.save_network(changed.clone()).unwrap_err();
+        assert!(error.to_string().contains("Choose an available port."));
+        assert_eq!(profile.read()?.network, original);
+
+        drop(occupied);
+        profile.save_network(changed.clone())?;
+        assert_eq!(profile.read()?.network, changed);
+        Ok(())
+    }
+
     #[test]
     fn saves_network_edits_while_the_configured_bridge_is_unavailable() -> Result<()> {
         let temp = tempfile::tempdir()?;

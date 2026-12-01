@@ -8,7 +8,7 @@ use crate::{
     application::{
         contracts::{Completion, Message, Request},
         failure::{Failure, Outcome},
-        files::{FileObject, Upload},
+        files::{FileObject, Upload, UploadSource},
         inference::{InferenceBackend, REQUEST_TIMEOUT},
     },
     domain::{Connection, Model, State},
@@ -16,15 +16,17 @@ use crate::{
 
 use super::{
     documents,
-    files::FileStore,
+    files::{FileStore, validate_upload},
     profile::Profile,
     provider::{self, ProviderError},
+    signed_files::SignedDownloads,
 };
 
 pub struct LocalInference {
     profile: Profile,
     http: reqwest::Client,
     files: FileStore,
+    signed_downloads: SignedDownloads,
 }
 
 impl LocalInference {
@@ -40,6 +42,7 @@ impl LocalInference {
             profile,
             http,
             files,
+            signed_downloads: SignedDownloads::new(),
         }
     }
 }
@@ -67,10 +70,24 @@ impl InferenceBackend for LocalInference {
     }
 
     async fn upload_file(&self, owner: Uuid, upload: Upload) -> Outcome<FileObject> {
+        let Upload {
+            filename,
+            source,
+            expires_after_seconds,
+        } = upload;
+        let bytes = match source {
+            UploadSource::Bytes(bytes) => bytes,
+            UploadSource::SignedUrl { url, sha256 } => {
+                validate_upload(&filename, expires_after_seconds)?;
+                self.signed_downloads.download(&url, sha256).await?
+            }
+        };
         let files = self.files.clone();
-        tokio::task::spawn_blocking(move || files.upload(owner, upload))
-            .await
-            .map_err(|_| Failure::settings())?
+        tokio::task::spawn_blocking(move || {
+            files.upload(owner, filename, bytes, expires_after_seconds)
+        })
+        .await
+        .map_err(|_| Failure::settings())?
     }
 
     async fn delete_file(&self, owner: Uuid, id: Uuid) -> Outcome<()> {

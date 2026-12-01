@@ -8,7 +8,6 @@ pub const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_REQUEST_FILE_BYTES: usize = 50_000_000;
 // Allow for base64 expansion and the rest of the JSON inference request.
 pub const MAX_INFERENCE_BODY_BYTES: usize = 68 * 1024 * 1024;
-pub const MAX_REQUEST_FILES: usize = 5;
 pub const MAX_UPLOAD_BODY_BYTES: usize = MAX_FILE_BYTES + 64 * 1024;
 pub const DEFAULT_EXPIRY_SECONDS: u64 = 3600;
 pub const MAX_EXPIRY_SECONDS: u64 = 30 * 24 * 3600;
@@ -16,8 +15,13 @@ pub const FILE_NOT_FOUND: &str = "FILE_NOT_FOUND";
 
 pub struct Upload {
     pub filename: String,
-    pub bytes: Vec<u8>,
+    pub source: UploadSource,
     pub expires_after_seconds: u64,
+}
+
+pub enum UploadSource {
+    Bytes(Vec<u8>),
+    SignedUrl { url: String, sha256: [u8; 32] },
 }
 
 #[derive(Serialize)]

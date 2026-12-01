@@ -5,9 +5,7 @@ use crate::{
     application::{
         contracts::{Attachment, Content, Image, Message, Part, Role, has_file},
         failure::{Failure, Outcome},
-        files::{
-            MAX_FILE_BYTES, MAX_INFERENCE_BODY_BYTES, MAX_REQUEST_FILE_BYTES, MAX_REQUEST_FILES,
-        },
+        files::{MAX_FILE_BYTES, MAX_INFERENCE_BODY_BYTES, MAX_REQUEST_FILE_BYTES},
     },
     domain::Model,
 };
@@ -104,7 +102,6 @@ pub(super) fn prepare(messages: Vec<Message>, model: &Model) -> Outcome<Vec<Mess
     let mut raw_bytes = 0;
     let mut image_bytes = 0;
     let mut images = 0;
-    let mut files = 0;
     for mut message in messages {
         if !has_file(&message) {
             result.push(message);
@@ -127,9 +124,8 @@ pub(super) fn prepare(messages: Vec<Message>, model: &Model) -> Outcome<Vec<Mess
                 return Err(Failure::document());
             };
             let (kind, bytes) = parse_attachment(&filename, &file_data)?;
-            files += 1;
             raw_bytes += bytes.len();
-            if files > MAX_REQUEST_FILES || raw_bytes > MAX_REQUEST_FILE_BYTES {
+            if raw_bytes > MAX_REQUEST_FILE_BYTES {
                 return Err(file_limit());
             }
             if kind == "pdf" && !vision {
@@ -270,7 +266,7 @@ fn file_limit() -> Failure {
     Failure::new(
         413,
         "FILE_REQUEST_LIMIT",
-        "Use up to five attachments, 10 MiB each and 50 MB total.",
+        "Use attachments of at most 10 MiB each and 50 MB total.",
     )
 }
 fn unsupported_images() -> Failure {

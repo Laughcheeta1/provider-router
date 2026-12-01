@@ -1,6 +1,7 @@
 //! Manage the private API processes and stream HTTP to the selected generation.
 use super::socket_transfer;
 use crate::infrastructure::profile::{Profile, random_token};
+use crate::presentation::http::browser_fallback;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
@@ -196,6 +197,7 @@ pub async fn serve(routes: impl FnOnce(CancellationToken) -> Router) -> Result<(
 }
 #[derive(Clone)]
 pub struct Proxy {
+    profile: Profile,
     client: Client<HttpConnector, Body>,
     routing: Arc<RwLock<Routing>>,
     predecessor: Arc<RwLock<Option<Predecessor>>>,
@@ -212,9 +214,10 @@ struct Routing {
     retired: Vec<Arc<Worker>>,
 }
 impl Proxy {
-    pub fn new(worker: Arc<Worker>) -> Self {
+    pub fn new(profile: Profile, worker: Arc<Worker>) -> Self {
         let client = Client::builder(TokioExecutor::new()).build_http();
         Self {
+            profile,
             client,
             routing: Arc::new(RwLock::new(Routing {
                 active: worker,
@@ -341,6 +344,10 @@ impl Proxy {
                 }
             }
         }
+        let browser = request
+            .headers()
+            .contains_key(header::ORIGIN)
+            .then(|| (request.method().clone(), request.headers().clone()));
         let worker = self.active();
         if worker.running()
             && let Ok(response) = self
@@ -349,7 +356,7 @@ impl Proxy {
         {
             return response;
         }
-        (
+        let response = (
             StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(serde_json::json!({"error": {
                 "code": "WORKER_UNAVAILABLE",
@@ -358,7 +365,13 @@ impl Proxy {
                 "param": null
             }})),
         )
-            .into_response()
+            .into_response();
+        if let Some((method, headers)) = browser
+            && let Ok(state) = self.profile.read()
+        {
+            return browser_fallback(response, &method, &headers, &state.network);
+        }
+        response
     }
 }
 fn cancel_copy(request: &Request) -> Request {
@@ -466,7 +479,9 @@ mod tests {
         let release = Arc::new(Notify::new());
         let (first, old_server) = fixture("old", release.clone()).await?;
         let (second, new_server) = fixture("new", Arc::new(Notify::new())).await?;
-        let proxy = Proxy::new(first);
+        let temp = tempfile::tempdir()?;
+        let profile = Profile::open(Some(temp.path().join("profile")))?;
+        let proxy = Proxy::new(profile, first);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         let routes = proxy.routes();
@@ -503,6 +518,75 @@ mod tests {
         server.abort();
         new_server.abort();
         old_server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restarting_worker_preserves_cors_and_preflight_for_approved_origins() -> Result<()> {
+        let origin = "https://app.example";
+        let temp = tempfile::tempdir()?;
+        let profile = Profile::open(Some(temp.path().join("profile")))?;
+        let network = profile.update_network(false, |network| {
+            network.browser_origins = vec![origin.into()];
+        })?;
+        let (worker, server) = fixture("exiting", Arc::new(Notify::new())).await?;
+        worker.process.lock().unwrap().start_kill()?;
+        time::timeout(Duration::from_secs(5), async {
+            while worker.running() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        server.abort();
+        let proxy = Proxy::new(profile, worker);
+
+        for (method, request_origin, status, allowed) in [
+            (
+                Method::POST,
+                origin,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(origin),
+            ),
+            (
+                Method::OPTIONS,
+                origin,
+                StatusCode::NO_CONTENT,
+                Some(origin),
+            ),
+            (
+                Method::POST,
+                "https://other.example",
+                StatusCode::FORBIDDEN,
+                None,
+            ),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri("/v1/inference")
+                .header(header::HOST, network.loopback_authority())
+                .header(header::ORIGIN, request_origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+                .body(Body::empty())?;
+            let response = proxy.forward(request).await;
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                allowed.map(HeaderValue::from_static).as_ref(),
+            );
+            if status == StatusCode::NO_CONTENT {
+                assert!(
+                    response.headers()[header::ACCESS_CONTROL_ALLOW_METHODS]
+                        .to_str()?
+                        .contains("POST")
+                );
+                assert!(
+                    response.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS]
+                        .to_str()?
+                        .contains("Content-Type")
+                );
+            }
+        }
         Ok(())
     }
 }

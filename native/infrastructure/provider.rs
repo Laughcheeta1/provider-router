@@ -701,34 +701,10 @@ impl CodexSse {
                     match event["type"].as_str() {
                         Some("response.completed") if event["response"].is_object() => {
                             let mut response = event["response"].clone();
-                            let terminal_count = response["output"].as_array().map_or(0, Vec::len);
-                            if !self.completed_items.is_empty()
-                                && self.completed_items.len() >= terminal_count
-                                && self
-                                    .completed_items
-                                    .keys()
-                                    .copied()
-                                    .eq(0..self.completed_items.len() as u64)
-                            {
-                                let mut items = std::mem::take(&mut self.completed_items);
-                                if let Some(terminal_items) = response["output"].as_array() {
-                                    for terminal_item in terminal_items {
-                                        if let Some(id) = terminal_item["id"].as_str()
-                                            && let Some(item) =
-                                                items.values_mut().find(|item| item["id"] == id)
-                                        {
-                                            item.as_object_mut()
-                                                .expect("SSE output items are objects")
-                                                .extend(
-                                                    terminal_item
-                                                        .as_object()
-                                                        .expect("an item with an ID is an object")
-                                                        .clone(),
-                                                );
-                                        }
-                                    }
-                                }
-                                response["output"] = Value::Array(items.into_values().collect());
+                            let terminal =
+                                response["output"].as_array().map_or(&[][..], Vec::as_slice);
+                            if let Some(items) = self.reconcile_output(terminal) {
+                                response["output"] = Value::Array(items);
                             }
                             return Ok(Some(response));
                         }
@@ -757,6 +733,45 @@ impl CodexSse {
             self.line.clear();
         }
         Ok(None)
+    }
+
+    /// Use streamed reasoning to enrich a consistent terminal decision.
+    fn reconcile_output(&self, terminal: &[Value]) -> Option<Vec<Value>> {
+        if self.completed_items.is_empty()
+            || !self
+                .completed_items
+                .keys()
+                .copied()
+                .eq(0..self.completed_items.len() as u64)
+        {
+            return None;
+        }
+
+        let mut streamed = self.completed_items.values();
+        if terminal.is_empty() {
+            return Some(streamed.cloned().collect());
+        }
+
+        let mut output = Vec::new();
+        for item in terminal {
+            let matching = loop {
+                let candidate = streamed.next()?;
+                if candidate == item
+                    || (candidate["type"] == item["type"]
+                        && item["id"].as_str().is_some_and(|id| candidate["id"] == id))
+                {
+                    break candidate;
+                }
+                if candidate["type"] == "reasoning" {
+                    output.push(candidate.clone());
+                }
+            };
+            let mut merged = matching.as_object()?.clone();
+            merged.extend(item.as_object()?.clone());
+            output.push(Value::Object(merged));
+        }
+        output.extend(streamed.filter(|item| item["type"] == "reasoning").cloned());
+        Some(output)
     }
 }
 fn invalid_compaction() -> anyhow::Error {
@@ -1127,6 +1142,41 @@ mod tests {
         assert_eq!(outcome["output"][0]["encrypted_content"], "opaque");
         assert_eq!(outcome["output"][0]["summary"], json!([]));
         assert_eq!(outcome["output"][1], call);
+    }
+    #[test]
+    fn codex_stream_keeps_terminal_output_and_omits_interim_calls() {
+        let interim = json!({
+            "type":"function_call", "id":"fc_interim", "call_id":"call_interim",
+            "name":"lookup", "arguments":"{}",
+        });
+        let terminal = json!({
+            "type":"message", "id":"msg_final", "role":"assistant",
+            "content":[{"type":"output_text","text":"Final answer."}],
+        });
+        for has_final_event in [false, true] {
+            let mut events =
+                vec![json!({"type":"response.output_item.done", "output_index":0, "item":interim})];
+            if has_final_event {
+                events.push(
+                    json!({"type":"response.output_item.done", "output_index":1, "item":terminal}),
+                );
+            }
+            events.push(json!({"type":"response.completed", "response":{
+                "status":"completed", "output":[terminal], "usage":{"input_tokens":3,"output_tokens":2},
+            }}));
+            let mut decoder = CodexSse::default();
+            let response = events
+                .iter()
+                .find_map(|event| {
+                    decoder
+                        .feed(format!("data: {event}\n\n").as_bytes())
+                        .unwrap()
+                })
+                .unwrap();
+            let completion = codex_output(response, false).unwrap();
+            assert_eq!(completion.content, "Final answer.");
+            assert!(completion.calls.is_empty());
+        }
     }
     #[test]
     fn openrouter_body_errors_keep_upstream_status_meaning() {

@@ -114,6 +114,17 @@ impl TerminalApp {
                     kind: EntryKind::Open(origins),
                     hint: "Browser origins allowed to call the API.",
                 },
+                Entry {
+                    label: "Simultaneous extractions".into(),
+                    kind: text(
+                        network
+                            .document_extraction_limit
+                            .map(|limit| limit.to_string())
+                            .unwrap_or_default(),
+                        "Unlimited",
+                    ),
+                    hint: "Extra document requests wait in order. Leave empty for unlimited extraction.",
+                },
             ];
             let mut changed = network.clone();
             let applied = match self
@@ -142,14 +153,25 @@ impl TerminalApp {
                             .parse()
                             .map(|port| changed.port = port)
                             .map_err(|_| anyhow!("Use a port from 1 to 65535.")),
-                        _ if value.is_empty() => {
+                        "Simultaneous extractions" if value.is_empty() => {
+                            changed.document_extraction_limit = None;
+                            Ok(())
+                        }
+                        "Simultaneous extractions" => value
+                            .parse()
+                            .map(|limit| changed.document_extraction_limit = Some(limit))
+                            .map_err(|_| {
+                                anyhow!("Enter a number from 1 to 65535, or leave empty.")
+                            }),
+                        "Docker bridge IP" if value.is_empty() => {
                             changed.container_bridge_host = None;
                             Ok(())
                         }
-                        _ => value
+                        "Docker bridge IP" => value
                             .parse()
                             .map(|host| changed.container_bridge_host = Some(host))
                             .map_err(|_| anyhow!("Enter an IPv4 or IPv6 address.")),
+                        _ => continue,
                     }
                 }
             };

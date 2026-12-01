@@ -16,10 +16,10 @@ This public identity probe returns installation identity, protocol compatibility
 
 ## GET /v1/connectivity
 
-A lightweight connection check uses the same client-key policy as inference. It returns Router identity, authentication policy, counts of exposed providers and models, and `ready` indicating whether at least one model is exposed. Router reports native compaction and prompt cache breakpoint support. `file_references` is true when the request uses a registered client key. Upstream account validity is checked during inference.
+A lightweight connection check uses the same client-key policy as inference. It returns Router identity, authentication policy, counts of exposed providers and models, and `ready` indicating whether at least one model is exposed. Router reports native compaction and prompt cache breakpoint support. `file_references` and `signed_file_uploads` are true when the request uses a registered client key. Upstream account validity is checked during inference.
 
 ```json
-{"name":"provider-router","protocol_version":1,"instance_id":"019a1111-1111-7111-8111-111111111111","version":"0.1.0","authentication_required":false,"ready":true,"providers":1,"models":2,"file_references":false,"compaction":true,"prompt_cache_breakpoints":true}
+{"name":"provider-router","protocol_version":1,"instance_id":"019a1111-1111-7111-8111-111111111111","version":"0.1.0","authentication_required":false,"ready":true,"providers":1,"models":2,"file_references":false,"signed_file_uploads":false,"compaction":true,"prompt_cache_breakpoints":true}
 ```
 
 A browser integration should first ask the user to connect, explain how to approve its own exact origin in Router, and handle local-network permission denial and unavailable services. Browser CORS approval and client API keys are separate controls. Enabling CORS does not disable required-key authentication. Each browser controls access from hosted HTTPS pages to HTTP localhost; use loopback targets and test supported browsers. `GET /health` remains available without a key, but browser origins still need approval. CLI clients without an Origin header remain compatible.
@@ -79,7 +79,11 @@ Completed responses use `object: "response"`, `status: "completed"`, standard me
 
 ## POST /v1/files
 
-Upload a supported document using OpenAI Files multipart form data. Supply `file` with its filename and `purpose=user_data`. Requests require a registered Router client key. The response is the OpenAI `file` object with an opaque `id`, `bytes`, `created_at`, `filename`, `purpose`, `expires_at` and `status`. Files expire after one hour by default. To set another expiration, send `expires_after[anchor]=created_at` and `expires_after[seconds]` between 3,600 and 2,592,000.
+Upload a supported document using multipart form data with `purpose=user_data` and a registered Router client key. Send either the `file` part with its filename and bytes, or the three text fields `file_url`, `filename` and `sha256`. For a signed URL import, `filename` must be a supported document name and `sha256` must be the 64-character hexadecimal SHA-256 of the full file contents.
+
+Router accepts current V4 signed HTTPS object URLs from `storage.attalid.ai` and `storage.googleapis.com` on port 443, with a signing lifetime of up to one hour and a URL length of up to 8 KiB. Router fetches the bytes directly from storage with a 30-second deadline, rejects redirects and nonpublic destinations, and checks the digest before retaining any bytes. Invalid URLs return `FILE_URL_INVALID` and a digest mismatch returns `FILE_CHECKSUM_MISMATCH`. Failed or timed-out downloads return `FILE_IMPORT_FAILED` or `FILE_IMPORT_TIMEOUT`.
+
+Both forms return the OpenAI `file` object with an opaque `id`, `bytes`, `created_at`, `filename`, `purpose`, `expires_at` and `status`. Stored files expire after one hour by default. To set another expiration, send `expires_after[anchor]=created_at` and `expires_after[seconds]` between 3,600 and 2,592,000.
 
 Router retains the bytes locally and only submits its existing text and image document representation to the provider. References remain valid across Router restarts until expiry or deletion. The upload size limit is 10 MiB. Only the uploading Router client key can reference or delete its stored files. Clients without keys can continue to send inline documents.
 
@@ -105,7 +109,7 @@ Send a Chat Completions request body with the intended model and attachments to 
 
 ## Attachment formats and limits
 
-For inline content, send a filename and a base64 data URL with the media type for its extension. Supported extensions are `.pdf`, `.docx`, `.txt`, `.md`, `.markdown`, `.csv` and `.xlsx`. Remote URLs are unsupported. Referenced files and inline files count toward the same request limits. Router processes attachments locally for both Codex and OpenRouter. It gives the model one user message per file, immediately before the user message that included the files. For formats other than PDF, the attachment message includes the filename alongside the extracted content.
+For inline content, send a filename and a base64 data URL with the media type for its extension. Supported extensions are `.pdf`, `.docx`, `.txt`, `.md`, `.markdown`, `.csv` and `.xlsx`. Import signed URLs through `POST /v1/files` and send the resulting file ID in inference requests. Referenced files and inline files count toward the same request limits. Router processes attachments locally for both Codex and OpenRouter. It gives the model one user message per file, immediately before the user message that included the files. For formats other than PDF, the attachment message includes the filename alongside the extracted content.
 
 - PDFs supply only a JPEG image of each page, in page order. The images let a vision model read the page and see tables, charts and layout.
 - DOCX supplies text, tables and supported embedded images. Text and Markdown supply their original UTF-8 text.
@@ -115,7 +119,7 @@ The limits apply across all attachments in a request. Router rejects content tha
 
 | Error code | HTTP status | Limit |
 | --- | --- | --- |
-| `FILE_REQUEST_LIMIT` | 413 | Up to five files, 10 MiB per file, and 50 MB (50,000,000 bytes) combined before base64 encoding. |
+| `FILE_REQUEST_LIMIT` | 413 | 10 MiB per file and 50 MB (50,000,000 bytes) combined before base64 encoding. |
 | `FILE_CONTEXT_LIMIT` | 413 | Up to 256 KiB of extracted UTF-8 text including filenames and labels, reduced if the model advertises a smaller context window. Up to 20 images and 12 MiB of encoded image data URLs across the request, and up to 20 pages per PDF. The text cap measures bytes. |
 | `REQUEST_TOO_LARGE` | 413 | Up to 68 MiB for the complete JSON request. |
 

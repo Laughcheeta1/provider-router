@@ -28,6 +28,35 @@ fn cli(profile: &Path, args: &[&str]) -> Result<Value> {
     );
     Ok(serde_json::from_slice(&output.stdout)?)
 }
+
+#[test]
+fn saves_and_clears_the_document_extraction_limit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let profile = temp.path().join("profile");
+    let show = ["network", "show"];
+    assert!(cli(&profile, &show)?["document_extraction_limit"].is_null());
+    cli(
+        &profile,
+        &["network", "set", "--document-extraction-limit", "2"],
+    )?;
+    assert_eq!(cli(&profile, &show)?["document_extraction_limit"], 2);
+
+    let invalid = Command::new(BIN)
+        .arg("--data-dir")
+        .arg(&profile)
+        .args(["network", "set", "--document-extraction-limit", "0"])
+        .output()?;
+    assert!(!invalid.status.success());
+    assert_eq!(cli(&profile, &show)?["document_extraction_limit"], 2);
+
+    cli(
+        &profile,
+        &["network", "set", "--clear-document-extraction-limit"],
+    )?;
+    assert!(cli(&profile, &show)?["document_extraction_limit"].is_null());
+    Ok(())
+}
+
 #[test]
 fn rejects_invalid_and_unassigned_bridge_hosts() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -291,6 +320,33 @@ async fn applies_shared_client_and_network_settings_to_the_running_api() -> Resu
         "Attachments fit the request."
     );
     assert_eq!(check["usage"]["total_tokens"], 0);
+
+    let import = |filename| {
+        client
+            .post(format!("{endpoint}/v1/files"))
+            .header("Content-Type", "multipart/form-data; boundary=router-test")
+            .body(format!(
+                concat!(
+                    "--router-test\r\ncontent-disposition: form-data; name=\"purpose\"\r\n\r\nuser_data\r\n",
+                    "--router-test\r\ncontent-disposition: form-data; name=\"file_url\"\r\n\r\nhttps://127.0.0.1/bucket/note.txt\r\n",
+                    "--router-test\r\ncontent-disposition: form-data; name=\"filename\"\r\n\r\n{}\r\n",
+                    "--router-test\r\ncontent-disposition: form-data; name=\"sha256\"\r\n\r\n{}\r\n",
+                    "--router-test--\r\n",
+                ),
+                filename,
+                "ab".repeat(32),
+            ))
+    };
+    assert_eq!(import("note.txt").send().await?.status(), 401);
+    for (filename, code) in [
+        ("../note.txt", "INVALID_REQUEST"),
+        ("note.txt", "FILE_URL_INVALID"),
+    ] {
+        let rejected = import(filename).bearer_auth(token).send().await?;
+        assert_eq!(rejected.status(), 400);
+        assert_eq!(rejected.json::<Value>().await?["error"]["code"], code);
+    }
+    assert!(!profile.join("files").exists());
 
     let upload = || {
         client

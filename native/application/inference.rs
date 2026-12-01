@@ -10,14 +10,18 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+const SETTINGS_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 pub trait InferenceBackend: Send + Sync + 'static {
     fn settings(&self) -> anyhow::Result<State>;
     fn prepare_documents(
@@ -44,7 +48,7 @@ pub trait InferenceBackend: Send + Sync + 'static {
 pub struct InferenceService<B> {
     backend: B,
     registry: Arc<Mutex<Registry>>,
-    document_slots: Arc<Semaphore>,
+    documents: DocumentQueue,
     shutdown: CancellationToken,
 }
 impl<B: InferenceBackend> InferenceService<B> {
@@ -52,7 +56,7 @@ impl<B: InferenceBackend> InferenceService<B> {
         Self {
             backend,
             registry: Arc::new(Mutex::new(Registry::default())),
-            document_slots: Arc::new(Semaphore::new(2)),
+            documents: DocumentQueue::default(),
             shutdown,
         }
     }
@@ -170,17 +174,7 @@ impl<B: InferenceBackend> InferenceService<B> {
         let mut dispatched = false;
         let actual = async {
             if request.messages.iter().any(contracts::has_file) {
-                let _permit = self
-                    .document_slots
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| {
-                        Failure::new(
-                            429,
-                            "DOCUMENT_BUSY",
-                            "Too many documents are being processed.",
-                        )
-                    })?;
+                let _permit = self.reserve_documents().await?;
                 let messages = std::mem::take(&mut request.messages);
                 request.messages = tokio::time::timeout(
                     Duration::from_secs(30),
@@ -233,6 +227,24 @@ impl<B: InferenceBackend> InferenceService<B> {
         }
         result
     }
+    async fn reserve_documents(&self) -> Outcome<DocumentLease<'_>> {
+        // A single waiter checks for capacity at a time. Tokio's mutex serves waiters in order.
+        let _front = self.documents.waiters.lock().await;
+        loop {
+            let limit = self.snapshot()?.network.document_extraction_limit;
+            if limit.is_none_or(|limit| {
+                self.documents.active.load(Ordering::Relaxed) < usize::from(limit.get())
+            }) {
+                self.documents.active.fetch_add(1, Ordering::Relaxed);
+                return Ok(DocumentLease(&self.documents));
+            }
+            // A settings change can let waiting jobs proceed while existing jobs keep running.
+            tokio::select! {
+                _ = self.documents.finished.notified() => {},
+                _ = tokio::time::sleep(SETTINGS_REFRESH_INTERVAL) => {},
+            }
+        }
+    }
     fn still_authorized(&self, principal: Principal) -> bool {
         let Ok(state) = self.backend.settings() else {
             return false;
@@ -246,7 +258,7 @@ impl<B: InferenceBackend> InferenceService<B> {
             })
     }
     async fn revoked(&self, principal: Principal) {
-        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        let mut interval = tokio::time::interval(SETTINGS_REFRESH_INTERVAL);
         loop {
             interval.tick().await;
             if !self.still_authorized(principal) {
@@ -255,6 +267,21 @@ impl<B: InferenceBackend> InferenceService<B> {
         }
     }
 }
+#[derive(Default)]
+struct DocumentQueue {
+    waiters: AsyncMutex<()>,
+    active: AtomicUsize,
+    finished: Notify,
+}
+
+struct DocumentLease<'a>(&'a DocumentQueue);
+impl Drop for DocumentLease<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+        self.0.finished.notify_one();
+    }
+}
+
 fn method_name(connection: &Connection) -> String {
     serde_json::to_value(connection.method)
         .unwrap_or(Value::Null)

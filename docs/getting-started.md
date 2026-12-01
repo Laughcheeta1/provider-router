@@ -22,6 +22,12 @@ Run a newer installer to upgrade. It preserves your profile and startup choice. 
 
 The account's profile is stored in the OS configuration directory under `provider-router-rust`. Use `--data-dir DIRECTORY` for a separate account-private profile. Linux uses a private local encryption key for the OpenRouter vault so the router can open it on a headless server. macOS uses Keychain and Windows uses Credential Manager. Router client keys are stored as hashes.
 
+## Queue document extraction
+
+In **API access**, leave **Simultaneous extractions** empty for unlimited extraction, the default. Enter a positive number to limit how many requests can extract documents at once. Additional admitted requests wait in order until a slot is free. Changes apply while Router is running. The API's usual request limits and deadlines still apply.
+
+Use `provider-router network set --document-extraction-limit 2` to set a limit or `provider-router network set --clear-document-extraction-limit` to return to unlimited extraction.
+
 ## Set the lifecycle
 
 New profiles default to **Run on startup**. Opening the dashboard registers the executable with your account's startup service. Keep the executable at its installed path. For a command-line setup, `provider-router startup startup` performs the same registration.

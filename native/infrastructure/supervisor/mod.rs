@@ -275,7 +275,7 @@ async fn serve_generation(
             .as_ref()
             .map(|incoming| incoming.installation.clone()),
     )?;
-    let proxy = Proxy::new(updates.start().await?);
+    let proxy = Proxy::new(profile.clone(), updates.start().await?);
     let mut inherited_bridge = None;
     let listener = if let Some(mut incoming) = incoming {
         ensure!(

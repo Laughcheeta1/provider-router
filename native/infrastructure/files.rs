@@ -5,8 +5,7 @@ use crate::application::{
     failure::{Failure, Outcome},
     files::{
         DEFAULT_EXPIRY_SECONDS, FileObject, MAX_EXPIRY_SECONDS, MAX_FILE_BYTES,
-        MAX_REQUEST_FILE_BYTES, MAX_REQUEST_FILES, Upload, file_key_required, file_not_found,
-        file_too_large, file_uuid,
+        MAX_REQUEST_FILE_BYTES, file_key_required, file_not_found, file_too_large, file_uuid,
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -51,21 +50,20 @@ impl FileStore {
         store
     }
 
-    pub(super) fn upload(&self, owner: Uuid, upload: Upload) -> Outcome<FileObject> {
-        if upload.filename.trim().is_empty()
-            || upload.filename.chars().count() > 255
-            || upload.filename.chars().any(char::is_control)
-            || upload.filename.contains(['/', '\\'])
-            || upload.bytes.is_empty()
-            || !(DEFAULT_EXPIRY_SECONDS..=MAX_EXPIRY_SECONDS)
-                .contains(&upload.expires_after_seconds)
-        {
+    pub(super) fn upload(
+        &self,
+        owner: Uuid,
+        filename: String,
+        bytes: Vec<u8>,
+        expires_after_seconds: u64,
+    ) -> Outcome<FileObject> {
+        if bytes.is_empty() {
             return Err(Failure::invalid());
         }
-        if upload.bytes.len() > MAX_FILE_BYTES {
+        if bytes.len() > MAX_FILE_BYTES {
             return Err(file_too_large());
         }
-        super::documents::file_type(&upload.filename)?;
+        validate_upload(&filename, expires_after_seconds)?;
         let mut dir = fs::DirBuilder::new();
         dir.recursive(true);
         #[cfg(unix)]
@@ -78,17 +76,16 @@ impl FileStore {
         let created_at = now();
         let record = StoredFile {
             owner,
-            filename: upload.filename,
-            bytes: upload.bytes.len(),
+            filename,
+            bytes: bytes.len(),
             created_at,
-            expires_at: created_at + upload.expires_after_seconds,
+            expires_at: created_at + expires_after_seconds,
         };
         let mut temp =
             tempfile::NamedTempFile::new_in(&self.0).map_err(|_| storage_unavailable())?;
         serde_json::to_writer(&mut temp, &record).map_err(|_| storage_unavailable())?;
         temp.write_all(b"\n").map_err(|_| storage_unavailable())?;
-        temp.write_all(&upload.bytes)
-            .map_err(|_| storage_unavailable())?;
+        temp.write_all(&bytes).map_err(|_| storage_unavailable())?;
         temp.as_file()
             .sync_all()
             .map_err(|_| storage_unavailable())?;
@@ -117,7 +114,6 @@ impl FileStore {
         owner: Option<Uuid>,
         mut messages: Vec<Message>,
     ) -> Outcome<Vec<Message>> {
-        let mut file_count = 0;
         let mut bytes_total = 0;
         for message in &mut messages {
             let Content::Parts(parts) = &mut message.content else {
@@ -127,10 +123,6 @@ impl FileStore {
                 let Part::File { file } = part else {
                     continue;
                 };
-                file_count += 1;
-                if file_count > MAX_REQUEST_FILES {
-                    return Err(file_too_large());
-                }
                 let file_id = match file {
                     Attachment::Reference { file_id } => file_id,
                     Attachment::Inline { file_data, .. } => {
@@ -229,6 +221,19 @@ impl FileStore {
     }
 }
 
+pub(super) fn validate_upload(filename: &str, expires_after_seconds: u64) -> Outcome<()> {
+    if filename.trim().is_empty()
+        || filename.chars().count() > 255
+        || filename.chars().any(char::is_control)
+        || filename.contains(['/', '\\'])
+        || !(DEFAULT_EXPIRY_SECONDS..=MAX_EXPIRY_SECONDS).contains(&expires_after_seconds)
+    {
+        return Err(Failure::invalid());
+    }
+    super::documents::file_type(filename)?;
+    Ok(())
+}
+
 fn read_metadata(reader: &mut BufReader<File>) -> io::Result<StoredFile> {
     // File contents follow the bounded, single-line JSON metadata without base64 inflation.
     let mut header = Vec::new();
@@ -278,11 +283,9 @@ mod tests {
         let created = first
             .upload(
                 owner,
-                Upload {
-                    filename: "note.txt".to_owned(),
-                    bytes: b"Read this from the retained file.".to_vec(),
-                    expires_after_seconds: 3600,
-                },
+                "note.txt".to_owned(),
+                b"Read this from the retained file.".to_vec(),
+                3600,
             )
             .unwrap();
         let request = || {
@@ -316,11 +319,13 @@ mod tests {
             input_modalities: vec!["text".into()],
         };
         let prepare = || {
-            let hydrated = reopened.resolve(Some(owner), request()).unwrap();
+            let history = (0..6).flat_map(|_| request()).collect();
+            let hydrated = reopened.resolve(Some(owner), history).unwrap();
             super::super::documents::prepare(hydrated, &model).unwrap()
         };
         let first_result = serde_json::to_value(prepare())?;
         assert_eq!(first_result, serde_json::to_value(prepare())?);
+        assert_eq!(first_result.as_array().unwrap().len(), 12);
         assert_eq!(
             first_result[0]["content"][1]["text"],
             "Read this from the retained file."

@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     io::{self, IsTerminal, Read},
+    num::NonZeroU16,
     path::PathBuf,
 };
 use uuid::Uuid;
@@ -152,6 +153,12 @@ pub enum NetworkCommand {
         origins: Vec<String>,
         #[arg(long)]
         clear_origins: bool,
+        /// Queue document requests above this many simultaneous extractions.
+        #[arg(long, conflicts_with = "clear_document_extraction_limit")]
+        document_extraction_limit: Option<NonZeroU16>,
+        /// Allow unlimited simultaneous document extractions.
+        #[arg(long)]
+        clear_document_extraction_limit: bool,
     },
 }
 #[derive(Subcommand)]
@@ -229,6 +236,8 @@ pub async fn execute(profile: Profile, command: Command) -> Result<()> {
                 no_require_key,
                 origins,
                 clear_origins,
+                document_extraction_limit,
+                clear_document_extraction_limit,
             } => json!(
                 profile.update_network(container_bridge_host.is_some(), |network| {
                     if let Some(host) = host {
@@ -245,6 +254,9 @@ pub async fn execute(profile: Profile, command: Command) -> Result<()> {
                     }
                     if clear_origins || !origins.is_empty() {
                         network.browser_origins = origins;
+                    }
+                    if clear_document_extraction_limit || document_extraction_limit.is_some() {
+                        network.document_extraction_limit = document_extraction_limit;
                     }
                 })?
             ),

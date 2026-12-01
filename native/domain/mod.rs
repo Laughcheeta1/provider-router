@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
+    num::NonZeroU16,
     path::PathBuf,
 };
 use uuid::Uuid;
@@ -40,6 +41,8 @@ pub struct Network {
     pub container_bridge_host: Option<IpAddr>,
     pub require_api_key: bool,
     pub browser_origins: Vec<String>,
+    #[serde(default)]
+    pub document_extraction_limit: Option<NonZeroU16>,
 }
 impl Default for Network {
     fn default() -> Self {
@@ -49,6 +52,7 @@ impl Default for Network {
             container_bridge_host: None,
             require_api_key: false,
             browser_origins: Vec::new(),
+            document_extraction_limit: None,
         }
     }
 }
@@ -306,7 +310,7 @@ mod tests {
         }
     }
     #[test]
-    fn existing_network_settings_load_with_the_bridge_disabled() {
+    fn existing_network_settings_load_with_optional_features_disabled() {
         let old = serde_json::json!({
             "host": "::1",
             "port": 47841,
@@ -319,6 +323,7 @@ mod tests {
         assert!(network.require_api_key);
         assert_eq!(network.browser_origins, ["https://example.com"]);
         assert!(network.container_bridge_host.is_none());
+        assert!(network.document_extraction_limit.is_none());
         assert!(!Network::default().require_api_key);
         network.container_bridge_host = Some("fd00::1".parse().unwrap());
         let encoded = serde_json::to_value(&network).unwrap();

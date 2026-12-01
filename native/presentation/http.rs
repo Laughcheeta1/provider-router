@@ -7,7 +7,7 @@ use crate::{
         files::{MAX_INFERENCE_BODY_BYTES, MAX_UPLOAD_BODY_BYTES, file_key_required, file_uuid},
         inference::{self, InferenceBackend, InferenceService, exposed},
     },
-    domain::State,
+    domain::{Network, State},
 };
 use axum::{
     Json, Router,
@@ -38,7 +38,16 @@ async fn dispatch<B: InferenceBackend>(
         Ok(result) => result,
         Err((failure, origin, id)) => (failure_response(failure), origin, id),
     };
-    let headers = response.headers_mut();
+    response_headers(response.headers_mut(), origin);
+    if let Some(id) = id {
+        response.headers_mut().insert(
+            "x-request-id",
+            HeaderValue::from_str(&id.to_string()).expect("UUID is a valid header"),
+        );
+    }
+    response
+}
+fn response_headers(headers: &mut HeaderMap, origin: Option<HeaderValue>) {
     headers
         .entry(header::CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
@@ -54,63 +63,70 @@ async fn dispatch<B: InferenceBackend>(
             HeaderValue::from_static("x-request-id"),
         );
     }
-    if let Some(id) = id {
-        headers.insert(
-            "x-request-id",
-            HeaderValue::from_str(&id.to_string()).expect("UUID is a valid header"),
-        );
+}
+fn request_origin(headers: &HeaderMap, network: &Network) -> Outcome<Option<HeaderValue>> {
+    let bridge = network.container_bridge_address().ok().flatten();
+    let allowed = [
+        Some(network.loopback_authority()),
+        Some(format!("localhost:{}", network.port)),
+        bridge.map(|address| address.to_string()),
+        bridge.map(|address| format!("host.docker.internal:{}", address.port())),
+    ];
+    if headers.get(header::HOST).is_some_and(|host| {
+        !allowed
+            .iter()
+            .flatten()
+            .any(|value| host.as_bytes() == value.as_bytes())
+    }) {
+        return Err(Failure::new(
+            403,
+            "HOST_REJECTED",
+            "Use the configured local Router endpoint.",
+        ));
     }
+    let origin = headers.get(header::ORIGIN);
+    if origin.is_some_and(|origin| {
+        !network
+            .browser_origins
+            .iter()
+            .any(|allowed| origin.as_bytes() == allowed.as_bytes())
+    }) {
+        return Err(Failure::new(
+            403,
+            "BROWSER_ORIGIN_REJECTED",
+            "Approve this website origin in Provider Router API access settings.",
+        ));
+    }
+    Ok(origin.cloned())
+}
+
+/// Let approved browsers receive a temporary failure even when the worker is restarting.
+pub(crate) fn browser_fallback(
+    response: Response,
+    method: &Method,
+    headers: &HeaderMap,
+    network: &Network,
+) -> Response {
+    let (mut response, origin) = match request_origin(headers, network) {
+        Ok(origin) if *method == Method::OPTIONS => {
+            (preflight(headers).unwrap_or_else(failure_response), origin)
+        }
+        Ok(origin) => (response, origin),
+        Err(failure) => (failure_response(failure), None),
+    };
+    response_headers(response.headers_mut(), origin);
     response
 }
+
 type ProtocolResult = Result<
     (Response, Option<HeaderValue>, Option<Uuid>),
     (Failure, Option<HeaderValue>, Option<Uuid>),
 >;
 impl<B: InferenceBackend> Api<B> {
     async fn request(&self, request: Request) -> ProtocolResult {
-        let headers = request.headers();
         let state = self.0.snapshot().map_err(|error| (error, None, None))?;
-        let bridge = state.network.container_bridge_address().ok().flatten();
-        let allowed = [
-            Some(state.network.loopback_authority()),
-            Some(format!("localhost:{}", state.network.port)),
-            bridge.map(|address| address.to_string()),
-            bridge.map(|address| format!("host.docker.internal:{}", address.port())),
-        ];
-        if headers.get(header::HOST).is_some_and(|host| {
-            !allowed
-                .iter()
-                .flatten()
-                .any(|value| host.as_bytes() == value.as_bytes())
-        }) {
-            return Err((
-                Failure::new(
-                    403,
-                    "HOST_REJECTED",
-                    "Use the configured local Router endpoint.",
-                ),
-                None,
-                None,
-            ));
-        }
-        let origin = headers.get(header::ORIGIN).cloned();
-        if origin.as_ref().is_some_and(|origin| {
-            !state
-                .network
-                .browser_origins
-                .iter()
-                .any(|allowed| origin.as_bytes() == allowed.as_bytes())
-        }) {
-            return Err((
-                Failure::new(
-                    403,
-                    "BROWSER_ORIGIN_REJECTED",
-                    "Approve this website origin in Provider Router API access settings.",
-                ),
-                None,
-                None,
-            ));
-        }
+        let origin = request_origin(request.headers(), &state.network)
+            .map_err(|error| (error, None, None))?;
         let mut id = None;
         match self.handle(request, &state, &mut id).await {
             Ok(response) => Ok((response, origin, id)),
@@ -163,6 +179,7 @@ impl<B: InferenceBackend> Api<B> {
                         .sum();
                     info["ready"] = json!(models > 0);
                     info["file_references"] = json!(self.0.can_reference_files(principal));
+                    info["signed_file_uploads"] = info["file_references"].clone();
                     info["compaction"] = json!(true);
                     info["prompt_cache_breakpoints"] = json!(true);
                     info["providers"] = json!(connections);
@@ -348,7 +365,9 @@ mod tests {
         domain::{Connection, Method as ProviderMethod, Model},
     };
     use axum::body::Body;
-    use tokio::sync::Notify;
+    use futures_util::poll;
+    use std::{num::NonZeroU16, pin::pin, sync::Mutex};
+    use tokio::sync::{Notify, mpsc, oneshot};
     struct PendingBackend {
         state: State,
         started: Arc<Notify>,
@@ -403,6 +422,129 @@ mod tests {
                 continuation: None,
             })
         }
+    }
+
+    struct DocumentBackend {
+        settings: Arc<Mutex<State>>,
+        started: mpsc::UnboundedSender<oneshot::Sender<()>>,
+    }
+    impl InferenceBackend for DocumentBackend {
+        fn settings(&self) -> anyhow::Result<State> {
+            Ok(self.settings.lock().unwrap().clone())
+        }
+        async fn prepare_documents(
+            &self,
+            messages: Vec<Message>,
+            _: &Model,
+            _: Option<Uuid>,
+        ) -> Outcome<Vec<Message>> {
+            let (release, finished) = oneshot::channel();
+            self.started.send(release).unwrap();
+            finished.await.unwrap();
+            Ok(messages)
+        }
+        async fn complete(&self, _: &Connection, _: &Inference) -> Outcome<Completion> {
+            panic!("attachment checks do not call the provider")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn document_requests_run_in_parallel_by_default_and_queue_when_configured()
+    -> anyhow::Result<()> {
+        let mut connection = Connection::new(ProviderMethod::Codex);
+        connection.exposed = true;
+        connection.models.push(Model {
+            id: "test-model".into(),
+            name: "Test model".into(),
+            reasoning_efforts: vec![],
+            default_reasoning_effort: None,
+            context_window: 128_000,
+            max_output_tokens: 4_000,
+            tools: false,
+            structured_output: false,
+            input_modalities: vec!["text".into()],
+        });
+        let settings = Arc::new(Mutex::new(State {
+            connections: vec![connection],
+            ..State::default()
+        }));
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let api = Arc::new(Api(InferenceService::new(
+            DocumentBackend {
+                settings: settings.clone(),
+                started,
+            },
+            CancellationToken::new(),
+        )));
+        let check = |id: Uuid| {
+            let request = axum::http::Request::post("/v1/attachment-checks")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-request-id", id.to_string())
+                .body(Body::from(
+                    json!({"model":"test-model","messages":[{"role":"user","content":[{
+                        "type":"file","file":{"filename":"test.txt","file_data":"data:text/plain;base64,SGVsbG8="}
+                    }]}]}).to_string(),
+                ))
+                .unwrap();
+            dispatch(ExtractState(api.clone()), request)
+        };
+        let mut parallel = pin!(futures_util::future::join_all(
+            (0..3).map(|_| check(Uuid::now_v7()))
+        ));
+        assert!(poll!(parallel.as_mut()).is_pending());
+        for _ in 0..3 {
+            starts.try_recv()?.send(()).unwrap();
+        }
+        for response in parallel.await {
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        settings.lock().unwrap().network.document_extraction_limit = NonZeroU16::new(1);
+        let queued_id = Uuid::now_v7();
+        let mut first = pin!(check(Uuid::now_v7()));
+        let mut next = pin!(check(Uuid::now_v7()));
+        let mut cancelled = pin!(check(queued_id));
+        let mut last = pin!(check(Uuid::now_v7()));
+        assert!(poll!(first.as_mut()).is_pending());
+        let release_first = starts.try_recv()?;
+        assert!(poll!(next.as_mut()).is_pending());
+        assert!(poll!(cancelled.as_mut()).is_pending());
+        assert!(poll!(last.as_mut()).is_pending());
+        assert!(matches!(
+            starts.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let cancel = axum::http::Request::post(format!("/v1/inference/{queued_id}/cancel"))
+            .body(Body::empty())?;
+        assert_eq!(
+            dispatch(ExtractState(api.clone()), cancel).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(cancelled.await.status().as_u16(), 499);
+        release_first.send(()).unwrap();
+        assert_eq!(first.await.status(), StatusCode::OK);
+        assert!(poll!(last.as_mut()).is_pending());
+        assert!(matches!(
+            starts.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(poll!(next.as_mut()).is_pending());
+        let release_next = starts.try_recv()?;
+        assert!(poll!(last.as_mut()).is_pending());
+        assert!(matches!(
+            starts.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        settings.lock().unwrap().network.document_extraction_limit = None;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(poll!(last.as_mut()).is_pending());
+        starts.try_recv()?.send(()).unwrap();
+        assert_eq!(last.await.status(), StatusCode::OK);
+        release_next.send(()).unwrap();
+        assert_eq!(next.await.status(), StatusCode::OK);
+        Ok(())
     }
 
     #[tokio::test]
