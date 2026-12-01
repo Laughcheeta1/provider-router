@@ -313,7 +313,6 @@ mod tests {
             reasoning_efforts: vec![],
             default_reasoning_effort: None,
             context_window: 128_000,
-            max_output_tokens: 4_000,
             tools: false,
             structured_output: false,
             input_modalities: vec!["text".into()],

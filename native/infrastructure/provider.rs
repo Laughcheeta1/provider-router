@@ -272,9 +272,6 @@ fn openrouter_payload(request: &Value) -> Result<Value> {
     if let Some(effort) = request.get("reasoning_effort") {
         payload["reasoning"] = json!({"effort": effort});
     }
-    if let Some(maximum) = request.get("max_output_tokens") {
-        payload["max_tokens"] = maximum.clone();
-    }
     for key in ["response_format", "tool_choice", "parallel_tool_calls"] {
         if let Some(value) = request.get(key) {
             payload[key] = value.clone();
@@ -508,7 +505,6 @@ fn codex_payload(request: &Value) -> Result<Value> {
     if let Some(parallel) = request.get("parallel_tool_calls") {
         payload["parallel_tool_calls"] = parallel.clone();
     }
-    // Codex controls the subscription output budget. The API validates the completed usage.
     if !compact && let Some(format) = request["response_format"]["json_schema"].as_object() {
         let mut format = format.clone();
         format.insert("type".into(), json!("json_schema"));
@@ -858,7 +854,9 @@ struct CodexModel {
     slug: String,
     display_name: Option<String>,
     context_window: Option<u64>,
-    max_output_tokens: Option<u64>,
+    // Keep the upstream positional catalog slot without using it as a limit.
+    #[serde(rename = "max_output_tokens")]
+    _unused_catalog_field: Option<serde::de::IgnoredAny>,
     default_reasoning_level: Option<String>,
     #[serde(default)]
     supported_reasoning_levels: Vec<Value>,
@@ -888,10 +886,6 @@ fn codex_model(entry: CodexModel) -> Option<Model> {
             .filter(|effort| efforts.contains(effort)),
         reasoning_efforts: efforts,
         context_window: context,
-        max_output_tokens: entry
-            .max_output_tokens
-            .filter(|value| *value > 0)
-            .unwrap_or((context / 5).max(1)),
         tools: true,
         structured_output: true,
         input_modalities: modalities(&entry.input_modalities),
@@ -906,15 +900,12 @@ struct OpenRouterModel {
     id: String,
     name: String,
     context_length: Option<u64>,
-    top_provider: Option<OpenRouterMaximum>,
+    #[serde(rename = "top_provider")]
+    _unused_provider_metadata: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     supported_parameters: Vec<String>,
     architecture: Option<OpenRouterArchitecture>,
     reasoning: Option<Map<String, Value>>,
-}
-#[derive(Deserialize)]
-struct OpenRouterMaximum {
-    max_completion_tokens: Option<u64>,
 }
 #[derive(Default, Deserialize)]
 struct OpenRouterArchitecture {
@@ -949,11 +940,6 @@ fn openrouter_model(entry: OpenRouterModel) -> Option<Model> {
             .map(str::to_owned),
         reasoning_efforts: efforts,
         context_window: context,
-        max_output_tokens: entry
-            .top_provider
-            .and_then(|value| value.max_completion_tokens)
-            .filter(|value| *value > 0)
-            .unwrap_or((context / 5).max(1)),
         tools: entry
             .supported_parameters
             .iter()
@@ -1025,8 +1011,9 @@ mod tests {
                 assert_eq!(models.len(), expected.len(), "{label}");
                 for (model, fields) in models.into_iter().zip(expected) {
                     let model = serde_json::to_value(model).unwrap();
+                    assert!(model.get("max_output_tokens").is_none(), "{label}");
                     for (key, expected) in fields.as_object().unwrap() {
-                        if matches!(key.as_str(), "context_window" | "max_output_tokens")
+                        if key == "context_window"
                             && let Some(raw) = expected.as_str()
                         {
                             assert_eq!(model[key].to_string(), raw, "{label}: {key}");
@@ -1251,7 +1238,6 @@ mod tests {
                 {"role":"assistant","content":null,"tool_calls":[{"id":"call_test","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
                 {"role":"tool","tool_call_id":"call_test","content":"result"},
             ],
-            "max_output_tokens": 15,
             "response_format": {"type":"json_schema","json_schema":{"name":"result","schema":{"type":"object"}}},
         });
         let payload = codex_payload(&request).unwrap();
@@ -1384,13 +1370,12 @@ mod tests {
             "tools":[tool],
             "tool_choice":"required",
             "reasoning_effort":"low",
-            "max_output_tokens":120,
         });
         let payload = openrouter_payload(&request).unwrap();
         assert_eq!(payload["tools"][0], tool);
         assert_eq!(payload["tool_choice"], "required");
         assert_eq!(payload["reasoning"]["effort"], "low");
-        assert_eq!(payload["max_tokens"], 120);
+        assert!(payload.get("max_tokens").is_none());
         let tool_call = json!({"type":"function","id":"call_test","function":{"name":"lookup","arguments":"{}"}});
         let reasoning = json!([{"type":"reasoning.encrypted", "id":"rs_test", "data":"opaque"}]);
         let mut completion = json!({

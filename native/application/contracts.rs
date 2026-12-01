@@ -19,8 +19,6 @@ pub struct Request {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_format: Option<Format>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
@@ -244,15 +242,6 @@ impl Request {
                 "The selected model does not support structured output.",
             ));
         }
-        if self
-            .max_output_tokens
-            .is_some_and(|max| max == 0 || max > model.max_output_tokens)
-        {
-            return Err(Failure::bad(
-                "OUTPUT_LIMIT",
-                "The output token limit exceeds this model’s capability.",
-            ));
-        }
         let mut calls = HashSet::new();
         let mut answered = HashSet::new();
         for message in &self.messages {
@@ -361,15 +350,6 @@ impl Request {
             return Err(Failure::provider(
                 "INVALID_COMPLETION",
                 "The provider returned a mismatched inference response.",
-            ));
-        }
-        if self
-            .max_output_tokens
-            .is_some_and(|max| completion.usage.output_tokens > max)
-        {
-            return Err(Failure::provider(
-                "OUTPUT_LIMIT",
-                "The provider exceeded the requested output budget.",
             ));
         }
         if self.compaction == Some(true) {

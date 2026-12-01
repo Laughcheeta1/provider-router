@@ -142,7 +142,6 @@ pub struct Model {
     pub reasoning_efforts: Vec<String>,
     pub default_reasoning_effort: Option<String>,
     pub context_window: u64,
-    pub max_output_tokens: u64,
     pub tools: bool,
     pub structured_output: bool,
     pub input_modalities: Vec<String>,
@@ -205,7 +204,6 @@ impl Connection {
                 !model.id.is_empty()
                     && !model.name.is_empty()
                     && model.context_window > 0
-                    && model.max_output_tokens > 0
                     && model
                         .default_reasoning_effort
                         .as_ref()

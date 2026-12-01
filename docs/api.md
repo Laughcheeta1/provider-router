@@ -32,13 +32,13 @@ Model discovery uses the OpenAI list shape. Every ID qualifies a model with its 
 {"object":"list","data":[{"id":"019a1111-1111-7111-8111-111111111111/gpt-6-luna","object":"model","created":0,"owned_by":"openai"}]}
 ```
 
-The `provider_router` extension on each model contains `connection_id`, `connection_name`, `provider`, `method`, upstream `model`, model `name`, allowed `reasoning_efforts`, `default_reasoning_effort`, `context_window`, `max_output_tokens`, `tools`, `structured_output`, and `input_modalities`. Only exposed models and allowed efforts are advertised. An omitted effort uses the configured default or first allowed effort.
+The `provider_router` extension on each model contains `connection_id`, `connection_name`, `provider`, `method`, upstream `model`, model `name`, allowed `reasoning_efforts`, `default_reasoning_effort`, `context_window`, `tools`, `structured_output`, and `input_modalities`. Only exposed models and allowed efforts are advertised. An omitted effort uses the configured default or first allowed effort.
 
 An unqualified upstream model ID is accepted only when exactly one exposed connection offers it. Ambiguous IDs are rejected before inference.
 
 ## POST /v1/chat/completions
 
-Supported request fields are `model`, `messages`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `reasoning_effort`, `max_tokens` or `max_completion_tokens`, `stream`, and `stream_options.include_usage`. Messages retain system/developer/user/assistant/tool roles, assistant `tool_calls`, and `tool_call_id` associations. Content accepts text strings and text blocks. User messages also accept inline `file` blocks and stored files as `{"type":"file","file":{"file_id":"file-…"}}`. Function tools use normal OpenAI JSON schemas. Structured output uses `response_format.type = "json_schema"`.
+Supported request fields are `model`, `messages`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `reasoning_effort`, `stream`, and `stream_options.include_usage`. Messages retain system/developer/user/assistant/tool roles, assistant `tool_calls`, and `tool_call_id` associations. Content accepts text strings and text blocks. User messages also accept inline `file` blocks and stored files as `{"type":"file","file":{"file_id":"file-…"}}`. Function tools use normal OpenAI JSON schemas. Structured output uses `response_format.type = "json_schema"`.
 
 ```json
 {
@@ -59,7 +59,7 @@ With `stream: true`, the service returns `chat.completion.chunk` SSE frames, a f
 
 ## POST /v1/responses
 
-Supported request fields are `model`, `instructions`, `input`, `tools`, `tool_choice`, `parallel_tool_calls`, `text.format`, `reasoning.effort`, `max_output_tokens`, `stream` and `store: false`. Input accepts a string, role-bearing messages, `function_call` items and their matching `function_call_output` items. User messages accept inline `input_file` blocks and stored files as `{"type":"input_file","file_id":"file-…"}`. Tools use Responses' flat function shape. `text.format.type = "json_schema"` requests structured output.
+Supported request fields are `model`, `instructions`, `input`, `tools`, `tool_choice`, `parallel_tool_calls`, `text.format`, `reasoning.effort`, `stream` and `store: false`. Input accepts a string, role-bearing messages, `function_call` items and their matching `function_call_output` items. User messages accept inline `input_file` blocks and stored files as `{"type":"input_file","file_id":"file-…"}`. Tools use Responses' flat function shape. `text.format.type = "json_schema"` requests structured output.
 
 ```json
 {
@@ -127,9 +127,9 @@ PDFs and documents with extracted images require a model that advertises image i
 
 ## GET /v1/providers
 
-This extension returns `{"protocol_version":1,"providers":[...]}`. Each provider entry contains `id`, `name`, `provider`, `method` and `models`. A model includes `id`, `name`, `reasoning_efforts`, `default_reasoning_effort`, `context_window`, `max_output_tokens`, `tools`, `structured_output` and `input_modalities`. The model's ID in this extension is its upstream ID; `/v1/models` publishes the qualified SDK ID.
+This extension returns `{"protocol_version":1,"providers":[...]}`. Each provider entry contains `id`, `name`, `provider`, `method` and `models`. A model includes `id`, `name`, `reasoning_efforts`, `default_reasoning_effort`, `context_window`, `tools`, `structured_output` and `input_modalities`. The model's ID in this extension is its upstream ID; `/v1/models` publishes the qualified SDK ID.
 
-OpenRouter reasoning choices come from the published model catalog. Codex choices come from the authenticated subscription catalog. Codex inference uses direct subscription HTTP (`codex_http`). The `image` modality indicates support for images extracted from attachments. If a catalog omits a maximum output size, Router applies a conservative local cap of one fifth of the context size; this is a Router policy cap, not a claim about the provider's native limit. Codex output budgets are checked after completion because these transports do not expose a supported hard output cap; a budget does not cap upstream billing or subscription usage.
+OpenRouter reasoning choices come from the published model catalog. Codex choices come from the authenticated subscription catalog. Codex inference uses direct subscription HTTP (`codex_http`). The `image` modality indicates support for images extracted from attachments. Codex and OpenRouter determine generation length. Usage reports the actual input and output tokens from the provider.
 
 ## Request cancellation and errors
 
@@ -160,7 +160,7 @@ For example, if the provider rejects the requested output schema, the Router ret
 
 The Router's inference deadline returns HTTP 504 with `error.code` set to `ROUTER_TIMEOUT`. Explicit client cancellation returns HTTP 499 with `error.code` set to `CANCELLED` on the in-flight inference request.
 
-The versioned extension `POST /v1/inference` accepts an explicit UUIDv7 request and connection ID and returns the normalized completion contract. The standard OpenAI endpoints above work with ordinary SDK clients.
+The versioned extension `POST /v1/inference` accepts an explicit UUIDv7 request and connection ID and returns the normalized completion contract. SDK clients can use the OpenAI endpoints above with the supported request fields. Omit output-token limit parameters from all inference requests.
 
 The native response can include `continuation` with its `connection_id`, selected `model` and provider-owned `state`. Add that complete object to the corresponding assistant message on the next request, followed by any matching tool results. Codex state contains the ordered Responses items. OpenRouter state contains its assistant message and resolved upstream route. An optional UUIDv7 `session_id` groups related requests for the provider's cache routing. Usage includes `cached_input_tokens` and `cache_write_tokens` when the provider reports them. Native inference includes the measured upstream request time in `usage.duration_ms`. OpenAI-compatible responses expose the same measurement in `provider_router.model_duration_ms`.
 

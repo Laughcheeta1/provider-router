@@ -40,8 +40,6 @@ struct Chat {
     tools: Vec<Tool>,
     response_format: Option<Format>,
     reasoning_effort: Option<String>,
-    max_tokens: Option<u64>,
-    max_completion_tokens: Option<u64>,
     #[serde(default)]
     stream: bool,
     stream_options: Option<StreamOptions>,
@@ -66,7 +64,6 @@ struct Responses {
     tools: Vec<FlatTool>,
     text: Option<Text>,
     reasoning: Option<Reasoning>,
-    max_output_tokens: Option<u64>,
     #[serde(default)]
     stream: bool,
     store: Option<bool>,
@@ -216,9 +213,6 @@ pub(super) fn decode(
     match surface {
         Surface::Chat => {
             let input: Chat = serde_json::from_value(value).map_err(|_| Failure::invalid())?;
-            if input.max_tokens.is_some() && input.max_completion_tokens.is_some() {
-                return Err(Failure::invalid());
-            }
             let (connection_id, model) = select(&input.model, connections)?;
             let tools = active_tools(input.tools, &input.tool_choice)?;
             Ok(OpenAi {
@@ -231,7 +225,6 @@ pub(super) fn decode(
                     tools,
                     reasoning_effort: input.reasoning_effort,
                     response_format: input.response_format,
-                    max_output_tokens: input.max_completion_tokens.or(input.max_tokens),
                     tool_choice: input.tool_choice,
                     parallel_tool_calls: input.parallel_tool_calls,
                     session_id: None,
@@ -289,7 +282,6 @@ pub(super) fn decode(
                     tools,
                     reasoning_effort: input.reasoning.and_then(|value| value.effort),
                     response_format,
-                    max_output_tokens: input.max_output_tokens,
                     tool_choice,
                     parallel_tool_calls: input.parallel_tool_calls,
                     session_id: input.session_id,
@@ -682,7 +674,6 @@ mod tests {
             reasoning_efforts: vec!["low".into()],
             default_reasoning_effort: Some("low".into()),
             context_window: 128_000,
-            max_output_tokens: 4_000,
             tools: true,
             structured_output: true,
             input_modalities: vec!["text".into()],
@@ -891,7 +882,6 @@ mod tests {
             reasoning_efforts: vec![],
             default_reasoning_effort: None,
             context_window: 128_000,
-            max_output_tokens: 4_000,
             tools: false,
             structured_output: false,
             input_modalities: vec!["text".into()],

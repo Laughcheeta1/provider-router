@@ -824,7 +824,6 @@ mod tests {
             reasoning_efforts: efforts.iter().map(|effort| (*effort).to_owned()).collect(),
             default_reasoning_effort: default.map(str::to_owned),
             context_window: 0,
-            max_output_tokens: 0,
             tools: false,
             structured_output: false,
             input_modalities: Vec::new(),

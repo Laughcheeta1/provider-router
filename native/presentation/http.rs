@@ -297,7 +297,7 @@ fn models(state: &State) -> Value {
             "provider_router":{"connection_id":connection.id,"connection_name":connection.name,"provider":provider,
                 "model":model.id,"method":connection.method,"name":model.name,"reasoning_efforts":model.reasoning_efforts,
                 "default_reasoning_effort":model.default_reasoning_effort,"context_window":model.context_window,
-                "max_output_tokens":model.max_output_tokens,"tools":model.tools,"structured_output":model.structured_output,
+                "tools":model.tools,"structured_output":model.structured_output,
                 "input_modalities":model.input_modalities}})
     })).collect();
     json!({"object":"list","data":rows})
@@ -459,7 +459,6 @@ mod tests {
             reasoning_efforts: vec![],
             default_reasoning_effort: None,
             context_window: 128_000,
-            max_output_tokens: 4_000,
             tools: false,
             structured_output: false,
             input_modalities: vec!["text".into()],
@@ -557,7 +556,6 @@ mod tests {
             reasoning_efforts: vec!["low".into()],
             default_reasoning_effort: Some("low".into()),
             context_window: 32_000,
-            max_output_tokens: 4_000,
             tools: true,
             structured_output: true,
             input_modalities: vec!["text".into()],
@@ -705,7 +703,6 @@ mod tests {
             reasoning_efforts: vec![],
             default_reasoning_effort: None,
             context_window: 128_000,
-            max_output_tokens: 4_000,
             tools: false,
             structured_output: false,
             input_modalities: vec!["text".into()],

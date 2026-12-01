@@ -305,6 +305,18 @@ async fn applies_shared_client_and_network_settings_to_the_running_api() -> Resu
         &profile,
         serde_json::json!({"type":"save_connection", "connection":connection}),
     )?;
+    let catalog: Value = client
+        .get(&models)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let capabilities = &catalog["data"][0]["provider_router"];
+    assert_eq!(capabilities["context_window"], 64_000);
+    assert!(capabilities.get("max_output_tokens").is_none());
+
     let attachment = client.post(format!("{endpoint}/v1/attachment-checks"))
         .bearer_auth(token)
         .json(&serde_json::json!({
