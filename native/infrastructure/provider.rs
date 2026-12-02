@@ -98,7 +98,7 @@ pub async fn infer(
                     .json(&payload),
             )
             .await?;
-            let completion = bounded_json::<Value>(response).await?;
+            let completion: Value = response.json().await.map_err(|_| invalid_response())?;
             let model_duration = started.elapsed();
             if let Some(error) = openrouter_body_error(&completion) {
                 bail!(upstream_body_failure(error));
@@ -214,6 +214,9 @@ fn openrouter_payload(request: &Value) -> Result<Value> {
         }
         messages.push(message);
     }
+    if let Some(instructions) = request["provider_options"].get("instructions") {
+        messages.insert(0, json!({"role":"system","content":instructions}));
+    }
     let mut payload = json!({
         "model": request["model"],
         "messages": messages,
@@ -274,6 +277,16 @@ fn openrouter_payload(request: &Value) -> Result<Value> {
     }
     for key in ["response_format", "tool_choice", "parallel_tool_calls"] {
         if let Some(value) = request.get(key) {
+            payload[key] = value.clone();
+        }
+    }
+    if let Some(options) = request["provider_options"].as_object() {
+        for (name, value) in options {
+            let key = match name.as_str() {
+                "max_output_tokens" => "max_completion_tokens",
+                "reasoning_options" | "instructions" => continue,
+                name => name,
+            };
             payload[key] = value.clone();
         }
     }
@@ -393,6 +406,24 @@ fn openrouter_output(response: &OpenRouterCompletion) -> Result<Completion> {
         cache_write: usage_details.and_then(|details| details["cache_write_tokens"].as_u64()),
     })
 }
+fn codex_content(parts: &[Value], text_kind: &str) -> Vec<Value> {
+    parts
+        .iter()
+        .map(|part| match part["type"].as_str() {
+            Some("image_url") => {
+                let mut image = json!({
+                    "type": "input_image", "image_url": part["image_url"]["url"]
+                });
+                if let Some(detail) = part["image_url"].get("detail") {
+                    image["detail"] = detail.clone();
+                }
+                image
+            }
+            Some("input_audio") => part.clone(),
+            _ => json!({"type": text_kind, "text": part["text"]}),
+        })
+        .collect()
+}
 fn codex_payload(request: &Value) -> Result<Value> {
     let mut input = Vec::new();
     for message in request["messages"].as_array().into_iter().flatten() {
@@ -432,7 +463,10 @@ fn codex_payload(request: &Value) -> Result<Value> {
             })?;
             input.push(json!({
                 "type": "function_call_output", "call_id": call_id,
-                "output": text_content(&message["content"]),
+                "output": message["content"].as_array().map_or_else(
+                    || message["content"].clone(),
+                    |parts| json!(codex_content(parts, "input_text"))
+                ),
             }));
             continue;
         }
@@ -442,15 +476,7 @@ fn codex_payload(request: &Value) -> Result<Value> {
             "input_text"
         };
         let content = if let Some(parts) = message["content"].as_array() {
-            parts
-                .iter()
-                .map(|part| match part["type"].as_str() {
-                    Some("image_url") => json!({
-                        "type": "input_image", "image_url": part["image_url"]["url"]
-                    }),
-                    _ => json!({"type": kind, "text": part["text"]}),
-                })
-                .collect::<Vec<_>>()
+            codex_content(parts, kind)
         } else {
             let text = text_content(&message["content"]);
             if text.is_empty() {
@@ -496,19 +522,65 @@ fn codex_payload(request: &Value) -> Result<Value> {
         payload["reasoning"] = json!({"effort": effort, "summary": "auto"});
     }
     if !compact && let Some(choice) = request.get("tool_choice") {
-        payload["tool_choice"] = if choice.is_object() {
-            json!({"type": "function", "name": choice["function"]["name"]})
-        } else {
-            choice.clone()
+        payload["tool_choice"] = match choice["type"].as_str() {
+            Some("function") => json!({"type": "function", "name": choice["function"]["name"]}),
+            Some("allowed_tools") => json!({
+                "type": "allowed_tools",
+                "mode": choice["allowed_tools"]["mode"],
+                "tools": choice["allowed_tools"]["tools"].as_array().into_iter().flatten().map(|tool| {
+                    if tool["type"] == "function" && tool.get("function").is_some() {
+                        json!({"type":"function", "name":tool["function"]["name"]})
+                    } else {
+                        tool.clone()
+                    }
+                }).collect::<Vec<_>>(),
+            }),
+            _ => choice.clone(),
         };
     }
     if let Some(parallel) = request.get("parallel_tool_calls") {
         payload["parallel_tool_calls"] = parallel.clone();
     }
-    if !compact && let Some(format) = request["response_format"]["json_schema"].as_object() {
-        let mut format = format.clone();
-        format.insert("type".into(), json!("json_schema"));
+    if !compact && let Some(format) = request.get("response_format") {
+        let format = if let Some(schema) = format["json_schema"].as_object() {
+            let mut schema = schema.clone();
+            schema.insert("type".into(), json!("json_schema"));
+            Value::Object(schema)
+        } else {
+            format.clone()
+        };
         payload["text"] = json!({"format": format});
+    }
+    if let Some(options) = request["provider_options"].as_object() {
+        for (name, value) in options {
+            match name.as_str() {
+                "max_tokens" | "max_completion_tokens" => {
+                    if !options.contains_key("max_completion_tokens")
+                        || name == "max_completion_tokens"
+                    {
+                        payload["max_output_tokens"] = value.clone();
+                    }
+                }
+                "verbosity" => payload["text"]["verbosity"] = value.clone(),
+                "reasoning_options" => {
+                    for (key, value) in value.as_object().into_iter().flatten() {
+                        payload["reasoning"][key] = value.clone();
+                    }
+                }
+                "include" if value.is_array() => {
+                    let mut include = value.clone();
+                    if let Some(items) = include.as_array_mut()
+                        && !items
+                            .iter()
+                            .any(|item| item == "reasoning.encrypted_content")
+                    {
+                        items.push(json!("reasoning.encrypted_content"));
+                    }
+                    payload["include"] = include;
+                }
+                name => payload[name] = value.clone(),
+            }
+        }
     }
     Ok(payload)
 }
@@ -569,18 +641,25 @@ async fn codex_request(
             rejected = Some(credentials.access_token);
             continue;
         }
-        return check_status(response);
+        return check_status(response).await;
     }
     unreachable!("the final Codex attempt returns a response or error")
 }
 async fn send(request: RequestBuilder) -> Result<Response> {
-    check_status(request.send().await.map_err(|_| unavailable())?)
+    check_status(request.send().await.map_err(|_| unavailable())?).await
 }
-fn check_status(response: Response) -> Result<Response> {
-    match response.status().as_u16() {
-        200..=299 => Ok(response),
-        status => Err(status_failure(status)),
+async fn check_status(response: Response) -> Result<Response> {
+    let status = response.status().as_u16();
+    if (200..=299).contains(&status) {
+        return Ok(response);
     }
+    if status == 400
+        && let Ok(body) = bounded_json::<Value>(response).await
+        && let Some(error) = context_error(&body["error"])
+    {
+        return Err(error);
+    }
+    Err(status_failure(status))
 }
 /// OpenRouter reports failures after its headers inside an HTTP 200 body, possibly without completion fields.
 fn openrouter_body_error(completion: &Value) -> Option<&Value> {
@@ -590,6 +669,9 @@ fn openrouter_body_error(completion: &Value) -> Option<&Value> {
 }
 /// An in-body provider error carries the HTTP status the provider would have returned.
 fn upstream_body_failure(error: &Value) -> anyhow::Error {
+    if let Some(error) = context_error(error) {
+        return error;
+    }
     match error["code"]
         .as_u64()
         .and_then(|code| u16::try_from(code).ok())
@@ -644,7 +726,20 @@ fn output_limit() -> anyhow::Error {
     )
 }
 /// Streamed upstream failures keep the meaning of the equivalent HTTP status.
+fn context_error(error: &Value) -> Option<anyhow::Error> {
+    (error["code"].as_str() == Some("context_length_exceeded")).then(|| {
+        failure(
+            400,
+            "context_length_exceeded",
+            "The input exceeds the model's context window.",
+        )
+    })
+}
+
 fn stream_failure(error: &Value) -> anyhow::Error {
+    if let Some(error) = context_error(error) {
+        return error;
+    }
     match error["code"].as_str() {
         Some("server_error") => unavailable(),
         Some("rate_limit_exceeded") => failure(
@@ -676,13 +771,10 @@ async fn completed_response(mut response: Response) -> Result<Value> {
 struct CodexSse {
     line: Vec<u8>,
     data: Vec<u8>,
-    received: usize,
     completed_items: BTreeMap<u64, Value>,
 }
 impl CodexSse {
     fn feed(&mut self, chunk: &[u8]) -> Result<Option<Value>> {
-        self.received += chunk.len();
-        ensure!(self.received <= MAX_PROVIDER_BYTES, output_limit());
         for line in chunk.split_inclusive(|byte| *byte == b'\n') {
             self.line.extend_from_slice(line);
             if !line.ends_with(b"\n") {
@@ -1424,8 +1516,8 @@ mod tests {
             .is_err()
         );
     }
-    #[test]
-    fn upstream_statuses_distinguish_request_rejections_from_provider_failures() {
+    #[tokio::test]
+    async fn upstream_statuses_distinguish_request_rejections_from_provider_failures() {
         let cases = [
             (400, 400, "PROVIDER_REQUEST_REJECTED"),
             (413, 400, "PROVIDER_REQUEST_REJECTED"),
@@ -1443,6 +1535,7 @@ mod tests {
                 .body("upstream-private-detail")
                 .unwrap();
             let error = check_status(response.into())
+                .await
                 .unwrap_err()
                 .downcast::<ProviderError>()
                 .unwrap();
@@ -1459,6 +1552,24 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn context_overflow_retains_the_provider_error_code() {
+        let body = json!({"error":{"code":"context_length_exceeded", "message":"private provider detail"}});
+        let response = axum::http::Response::builder()
+            .status(400)
+            .body(body.to_string())
+            .unwrap();
+        let errors = [
+            check_status(response.into()).await.unwrap_err(),
+            upstream_body_failure(&body["error"]),
+            stream_failure(&body["error"]),
+        ];
+        for error in errors {
+            let error = error.downcast::<ProviderError>().unwrap();
+            assert_eq!((error.status, error.code), (400, "context_length_exceeded"));
+        }
+    }
+
     #[tokio::test]
     async fn upstream_transport_failure_remains_unavailable() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

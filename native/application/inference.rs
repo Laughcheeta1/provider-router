@@ -2,7 +2,7 @@
 use super::{
     contracts::{self, Completion, Message, Request as Inference},
     failure::{Failure, Outcome},
-    files::{FILE_NOT_FOUND, FileObject, Upload, file_key_required},
+    files::{FILE_NOT_FOUND, FileList, FileListQuery, FileObject, Upload, file_key_required},
 };
 use crate::domain::{Connection, Method, Model, State};
 use serde_json::Value;
@@ -20,7 +20,6 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 const SETTINGS_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 pub trait InferenceBackend: Send + Sync + 'static {
     fn settings(&self) -> anyhow::Result<State>;
@@ -29,6 +28,7 @@ pub trait InferenceBackend: Send + Sync + 'static {
         messages: Vec<Message>,
         model: &Model,
         file_owner: Option<Uuid>,
+        pdf_only: bool,
     ) -> impl Future<Output = Outcome<Vec<Message>>> + Send;
     fn file_references_supported(&self) -> bool {
         false
@@ -37,6 +37,19 @@ pub trait InferenceBackend: Send + Sync + 'static {
         async { Err(Failure::not_found()) }
     }
     fn delete_file(&self, _: Uuid, _: Uuid) -> impl Future<Output = Outcome<()>> + Send {
+        async { Err(Failure::not_found()) }
+    }
+    fn list_files(
+        &self,
+        _: Uuid,
+        _: FileListQuery,
+    ) -> impl Future<Output = Outcome<FileList>> + Send {
+        async { Err(Failure::not_found()) }
+    }
+    fn retrieve_file(&self, _: Uuid, _: Uuid) -> impl Future<Output = Outcome<FileObject>> + Send {
+        async { Err(Failure::not_found()) }
+    }
+    fn file_content(&self, _: Uuid, _: Uuid) -> impl Future<Output = Outcome<Vec<u8>>> + Send {
         async { Err(Failure::not_found()) }
     }
     fn complete(
@@ -80,6 +93,22 @@ impl<B: InferenceBackend> InferenceService<B> {
         let owner = principal.file_owner().ok_or_else(file_key_required)?;
         self.backend.delete_file(owner, id).await
     }
+    pub async fn list_files(
+        &self,
+        principal: Principal,
+        query: FileListQuery,
+    ) -> Outcome<FileList> {
+        let owner = principal.file_owner().ok_or_else(file_key_required)?;
+        self.backend.list_files(owner, query).await
+    }
+    pub async fn retrieve_file(&self, principal: Principal, id: Uuid) -> Outcome<FileObject> {
+        let owner = principal.file_owner().ok_or_else(file_key_required)?;
+        self.backend.retrieve_file(owner, id).await
+    }
+    pub async fn file_content(&self, principal: Principal, id: Uuid) -> Outcome<Vec<u8>> {
+        let owner = principal.file_owner().ok_or_else(file_key_required)?;
+        self.backend.file_content(owner, id).await
+    }
     pub fn cancel(&self, id: Uuid, principal: Principal) -> Outcome<()> {
         let registry = self.registry.lock().map_err(|_| Failure::settings())?;
         let pending = registry
@@ -97,20 +126,6 @@ impl<B: InferenceBackend> InferenceService<B> {
                 409,
                 "REQUEST_REPLAYED",
                 "This request identifier has already been used.",
-            ));
-        }
-        if registry.active.len() >= 16
-            || registry
-                .active
-                .values()
-                .filter(|pending| pending.client == client)
-                .count()
-                >= 4
-        {
-            return Err(Failure::new(
-                429,
-                "CLIENT_BUSY",
-                "Too many inference requests are active.",
             ));
         }
         let cancel = self.shutdown.child_token();
@@ -134,6 +149,7 @@ impl<B: InferenceBackend> InferenceService<B> {
         principal: Principal,
         mut request: Inference,
         check: bool,
+        pdf_only: bool,
     ) -> Outcome<Completion> {
         if request.request_id.get_version_num() != 7 || request.connection_id.get_version_num() != 7
         {
@@ -164,7 +180,7 @@ impl<B: InferenceBackend> InferenceService<B> {
             ));
         }
         request.validate(model)?;
-        if request.reasoning_effort.is_none() {
+        if !request.public_api && request.reasoning_effort.is_none() {
             request.reasoning_effort = model
                 .default_reasoning_effort
                 .clone()
@@ -176,13 +192,10 @@ impl<B: InferenceBackend> InferenceService<B> {
             if request.messages.iter().any(contracts::has_file) {
                 let _permit = self.reserve_documents().await?;
                 let messages = std::mem::take(&mut request.messages);
-                request.messages = tokio::time::timeout(
-                    Duration::from_secs(30),
-                    self.backend
-                        .prepare_documents(messages, model, principal.file_owner()),
-                )
-                .await
-                .map_err(|_| Failure::document())??;
+                request.messages = self
+                    .backend
+                    .prepare_documents(messages, model, principal.file_owner(), pdf_only)
+                    .await?;
             }
             if check {
                 return Ok(Completion {
@@ -211,7 +224,7 @@ impl<B: InferenceBackend> InferenceService<B> {
         let result = tokio::select! {
             _ = lease.cancel.cancelled() => Err(Failure::cancelled()),
             _ = self.revoked(principal) => Err(Failure::cancelled()),
-            result = tokio::time::timeout(REQUEST_TIMEOUT, actual) => result.unwrap_or_else(|_| Err(Failure::router_timeout())),
+            result = actual => result,
         };
         // A corrected file reference may reuse this ID because no model call was attempted.
         lease.retryable = !dispatched

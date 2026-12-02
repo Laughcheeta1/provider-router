@@ -4,7 +4,7 @@ mod openai;
 use crate::{
     application::{
         failure::{Failure, Outcome},
-        files::{MAX_INFERENCE_BODY_BYTES, MAX_UPLOAD_BODY_BYTES, file_key_required, file_uuid},
+        files::{FileListQuery, file_key_required, file_uuid},
         inference::{self, InferenceBackend, InferenceService, exposed},
     },
     domain::{Network, State},
@@ -13,19 +13,20 @@ use axum::{
     Json, Router,
     body::to_bytes,
     extract::State as ExtractState,
-    extract::{DefaultBodyLimit, Request},
+    extract::{DefaultBodyLimit, Query, Request},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{io::Read, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ZSTD_BODY: usize = 128 * 1024 * 1024;
+
 pub fn router<B: InferenceBackend>(backend: B, shutdown: CancellationToken) -> Router {
     Router::new()
         .fallback(dispatch::<B>)
-        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES))
+        .layer(DefaultBodyLimit::disable())
         .with_state(Arc::new(Api(InferenceService::new(backend, shutdown))))
 }
 struct Api<B>(InferenceService<B>);
@@ -160,7 +161,7 @@ impl<B: InferenceBackend> Api<B> {
             if principal.file_owner().is_none() {
                 return Err(file_key_required());
             }
-            let upload = files::upload(request, REQUEST_BODY_TIMEOUT).await?;
+            let upload = files::upload(request).await?;
             return Ok(Json(self.0.upload_file(principal, upload).await?).into_response());
         }
         if request.method() == Method::DELETE
@@ -170,6 +171,27 @@ impl<B: InferenceBackend> Api<B> {
             return Ok(Json(json!({"id":file_id,"object":"file","deleted":true})).into_response());
         }
         if request.method() == Method::GET {
+            if path == "/v1/files" {
+                let query = Query::<FileListQuery>::try_from_uri(request.uri())
+                    .map_err(|_| Failure::invalid())?
+                    .0;
+                return Ok(Json(self.0.list_files(principal, query).await?).into_response());
+            }
+            if let Some(file_path) = path.strip_prefix("/v1/files/") {
+                if let Some(id) = file_path.strip_suffix("/content") {
+                    let bytes = self.0.file_content(principal, file_uuid(id)?).await?;
+                    return Ok(
+                        ([(header::CONTENT_TYPE, "application/octet-stream")], bytes)
+                            .into_response(),
+                    );
+                }
+                return Ok(Json(
+                    self.0
+                        .retrieve_file(principal, file_uuid(file_path)?)
+                        .await?,
+                )
+                .into_response());
+            }
             return match path {
                 "/v1/connectivity" => {
                     let mut info = health();
@@ -213,6 +235,7 @@ impl<B: InferenceBackend> Api<B> {
             _ => return Err(Failure::not_found()),
         };
         let check_attachments = path == "/v1/attachment-checks";
+        let pdf_only = path == "/v1/chat/completions";
         let correlation = headers
             .get("x-request-id")
             .and_then(|header| header.to_str().ok())
@@ -233,36 +256,7 @@ impl<B: InferenceBackend> Api<B> {
                 "Use application/json for inference requests.",
             ));
         }
-        let bytes = tokio::time::timeout(
-            REQUEST_BODY_TIMEOUT,
-            to_bytes(request.into_body(), MAX_INFERENCE_BODY_BYTES),
-        )
-        .await
-        .map_err(|_| {
-            Failure::new(
-                408,
-                "REQUEST_TIMEOUT",
-                "The request body took too long to read.",
-            )
-        })?
-        .map_err(|error| {
-            use std::error::Error;
-            if error
-                .source()
-                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
-            {
-                Failure::new(
-                    413,
-                    "REQUEST_TOO_LARGE",
-                    "The request exceeds the supported size.",
-                )
-            } else {
-                Failure::bad("INVALID_JSON", "The request body could not be read.")
-            }
-        })?;
-        let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
-            Failure::bad("INVALID_JSON", "The request body must contain valid JSON.")
-        })?;
+        let (value, body_len) = inference_body(request, surface).await?;
         let (inference, openai) = match surface {
             Some(surface) => {
                 let openai = openai::decode(
@@ -278,10 +272,41 @@ impl<B: InferenceBackend> Api<B> {
                 None,
             ),
         };
+        if surface.is_some() && !check_attachments {
+            let image_count = inference
+                .messages
+                .iter()
+                .map(|message| {
+                    let crate::application::contracts::Content::Parts(parts) = &message.content
+                    else {
+                        return 0;
+                    };
+                    parts
+                        .iter()
+                        .filter(|part| {
+                            matches!(
+                                part,
+                                crate::application::contracts::Part::ImageUrl { .. }
+                                    | crate::application::contracts::Part::StoredImage { .. }
+                            )
+                        })
+                        .count()
+                })
+                .sum::<usize>();
+            if image_count > 1500 {
+                return Err(Failure::bad(
+                    "too_many_images",
+                    "Send at most 1,500 image inputs.",
+                ));
+            }
+            if image_count > 0 && body_len > 512_000_000 {
+                return Err(body_too_large());
+            }
+        }
         *request_id = Some(inference.request_id);
         let completion = self
             .0
-            .infer(state, principal, inference, check_attachments)
+            .infer(state, principal, inference, check_attachments, pdf_only)
             .await?;
         Ok(match openai {
             Some(openai) => openai::response(&openai, &completion),
@@ -341,6 +366,79 @@ fn preflight(headers: &HeaderMap) -> Outcome<Response> {
     )
         .into_response())
 }
+async fn inference_body(
+    request: Request,
+    surface: Option<openai::Surface>,
+) -> Outcome<(Value, usize)> {
+    let compressed = match request.headers().get(header::CONTENT_ENCODING) {
+        None => false,
+        Some(encoding) if encoding.as_bytes().eq_ignore_ascii_case(b"identity") => false,
+        Some(encoding)
+            if matches!(surface, Some(openai::Surface::Responses))
+                && encoding.as_bytes().eq_ignore_ascii_case(b"zstd") =>
+        {
+            true
+        }
+        _ => {
+            return Err(Failure::bad(
+                "invalid_value",
+                "Unsupported request content encoding.",
+            ));
+        }
+    };
+    let limit = if compressed {
+        MAX_ZSTD_BODY
+    } else {
+        usize::MAX
+    };
+    let bytes = to_bytes(request.into_body(), limit)
+        .await
+        .map_err(|error| {
+            use std::error::Error;
+            if error
+                .source()
+                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
+            {
+                body_too_large()
+            } else {
+                Failure::bad("INVALID_JSON", "The request body could not be read.")
+            }
+        })?;
+    let parsed = |data: &[u8]| -> Outcome<(Value, usize)> {
+        let value = serde_json::from_slice(data).map_err(|_| {
+            Failure::bad("INVALID_JSON", "The request body must contain valid JSON.")
+        })?;
+        Ok((value, data.len()))
+    };
+    if !compressed {
+        return parsed(&bytes);
+    }
+    tokio::task::spawn_blocking(move || {
+        let max_decoded = bytes.len().saturating_mul(100).min(MAX_ZSTD_BODY);
+        let invalid_zstd = |_| Failure::bad("invalid_value", "The zstd request body is invalid.");
+        let mut decoded = Vec::new();
+        zstd::stream::read::Decoder::new(bytes.as_ref())
+            .map_err(invalid_zstd)?
+            .take(max_decoded as u64 + 1)
+            .read_to_end(&mut decoded)
+            .map_err(invalid_zstd)?;
+        if decoded.len() > max_decoded {
+            return Err(body_too_large());
+        }
+        parsed(&decoded)
+    })
+    .await
+    .map_err(|_| Failure::settings())?
+}
+
+fn body_too_large() -> Failure {
+    Failure::new(
+        413,
+        "request_too_large",
+        "The request exceeds the supported payload size.",
+    )
+}
+
 fn failure_response(failure: Failure) -> Response {
     let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let kind = match failure.status {
@@ -366,7 +464,7 @@ mod tests {
     };
     use axum::body::Body;
     use futures_util::poll;
-    use std::{num::NonZeroU16, pin::pin, sync::Mutex};
+    use std::{num::NonZeroU16, pin::pin, sync::Mutex, time::Duration};
     use tokio::sync::{Notify, mpsc, oneshot};
     struct PendingBackend {
         state: State,
@@ -381,6 +479,7 @@ mod tests {
             messages: Vec<Message>,
             _: &Model,
             _: Option<Uuid>,
+            _: bool,
         ) -> Outcome<Vec<Message>> {
             Ok(messages)
         }
@@ -400,6 +499,7 @@ mod tests {
             messages: Vec<Message>,
             _: &Model,
             _: Option<Uuid>,
+            _: bool,
         ) -> Outcome<Vec<Message>> {
             Ok(messages)
         }
@@ -437,6 +537,7 @@ mod tests {
             messages: Vec<Message>,
             _: &Model,
             _: Option<Uuid>,
+            _: bool,
         ) -> Outcome<Vec<Message>> {
             let (release, finished) = oneshot::channel();
             self.started.send(release).unwrap();
@@ -612,6 +713,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn responses_accepts_zstd_and_rejects_invalid_frames_and_excess_expansion()
+    -> anyhow::Result<()> {
+        let json = br#"{"model":"test-model","input":"test"}"#;
+        let request = |bytes| {
+            axum::http::Request::post("/v1/responses")
+                .header(header::CONTENT_ENCODING, "zstd")
+                .body(Body::from(bytes))
+        };
+        let packed = zstd::encode_all(json.as_slice(), 1)?;
+        let (unpacked, size) = inference_body(request(packed)?, Some(openai::Surface::Responses))
+            .await
+            .unwrap();
+        assert_eq!(unpacked["input"], "test");
+        assert_eq!(size, json.len());
+
+        let invalid = inference_body(
+            request(b"not zstd".to_vec())?,
+            Some(openai::Surface::Responses),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(invalid.status, 400);
+
+        let packed = zstd::encode_all(vec![b' '; 30_000].as_slice(), 1)?;
+        let oversized = inference_body(request(packed)?, Some(openai::Surface::Responses))
+            .await
+            .unwrap_err();
+        assert_eq!(oversized.status, 413);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn browser_file_uploads_are_owned_and_deletable() -> anyhow::Result<()> {
         use crate::infrastructure::{inference::LocalInference, profile::Profile};
 
@@ -652,11 +785,46 @@ mod tests {
         assert_eq!(body["filename"], "note.txt");
         assert_eq!(body["purpose"], "user_data");
         assert_eq!(body["bytes"], 5);
-        assert_eq!(
-            body["expires_at"].as_u64().unwrap() - body["created_at"].as_u64().unwrap(),
-            3600
-        );
+        assert!(body["expires_at"].is_null());
         let id = body["id"].as_str().unwrap();
+        let get = |path: &str, key: &str| {
+            axum::http::Request::get(path)
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .body(Body::empty())
+        };
+        let list = dispatch(
+            ExtractState(api.clone()),
+            get("/v1/files?purpose=user_data&limit=1", &owner_key)?,
+        )
+        .await;
+        let listed: Value = serde_json::from_slice(&to_bytes(list.into_body(), 4096).await?)?;
+        assert_eq!(
+            listed,
+            json!({"object":"list","data":[body],"first_id":id,"last_id":id,"has_more":false})
+        );
+        let next = dispatch(
+            ExtractState(api.clone()),
+            get(&format!("/v1/files?after={id}"), &owner_key)?,
+        )
+        .await;
+        let next: Value = serde_json::from_slice(&to_bytes(next.into_body(), 4096).await?)?;
+        assert_eq!(next["data"], json!([]));
+        let metadata = dispatch(
+            ExtractState(api.clone()),
+            get(&format!("/v1/files/{id}"), &owner_key)?,
+        )
+        .await;
+        assert_eq!(metadata.status(), StatusCode::OK);
+        let content_path = format!("/v1/files/{id}/content");
+        let content = dispatch(ExtractState(api.clone()), get(&content_path, &owner_key)?).await;
+        assert_eq!(content.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(content.into_body(), 4096).await?.as_ref(),
+            b"Hello"
+        );
+        let foreign_content =
+            dispatch(ExtractState(api.clone()), get(&content_path, &foreign_key)?).await;
+        assert_eq!(foreign_content.status(), StatusCode::NOT_FOUND);
         let preflight = axum::http::Request::builder()
             .method(Method::OPTIONS)
             .uri(format!("/v1/files/{id}"))
@@ -694,7 +862,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn deadline_and_client_cancel_have_distinct_http_errors() -> anyhow::Result<()> {
+    async fn client_cancellation_releases_the_request_and_blocks_replay() -> anyhow::Result<()> {
         let mut connection = Connection::new(ProviderMethod::Codex);
         connection.exposed = true;
         connection.models.push(Model {
@@ -742,15 +910,9 @@ mod tests {
         assert_eq!(accepted?.status(), StatusCode::OK);
         let replay = dispatch(ExtractState(api.clone()), infer(id)?).await;
         assert_eq!(replay.status(), StatusCode::CONFLICT);
-        let timed_out = dispatch(ExtractState(api), infer(Uuid::now_v7())?).await;
-        for (response, status, code) in [
-            (cancelled, 499, "CANCELLED"),
-            (timed_out, 504, "ROUTER_TIMEOUT"),
-        ] {
-            assert_eq!(response.status(), status);
-            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
-            assert_eq!(body["error"]["code"], code);
-        }
+        assert_eq!(cancelled.status(), 499);
+        let body: Value = serde_json::from_slice(&to_bytes(cancelled.into_body(), 4096).await?)?;
+        assert_eq!(body["error"]["code"], "CANCELLED");
         Ok(())
     }
 }

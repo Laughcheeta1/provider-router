@@ -1,5 +1,5 @@
 //! Render PDF pages as JPEGs for models with image input.
-use super::{Failure, Outcome, Part, context_limit, image};
+use super::{Failure, Outcome, Part, PdfDetail, image, text};
 use hayro::{
     PixmapSettings, RenderCache, RenderSettings,
     hayro_interpret::InterpreterSettings,
@@ -7,13 +7,12 @@ use hayro::{
     vello_cpu::color::palette::css::WHITE,
 };
 use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
-pub(super) fn render(bytes: Vec<u8>, image_budget: usize) -> Outcome<Vec<Part>> {
+pub(super) fn render(bytes: Vec<u8>, detail: Option<PdfDetail>) -> Outcome<Vec<Part>> {
+    let extracted = lopdf::Document::load_mem(&bytes).ok();
+
     let pdf = Pdf::new(bytes).map_err(|_| Failure::document())?;
     let pages = pdf.pages();
-    if pages.len() > 20 {
-        return Err(context_limit());
-    }
-    // Pages render independently. A few threads keep the document worker within its memory limit.
+    // Pages render independently. Keep rendering parallelism bounded.
     let workers = std::thread::available_parallelism()
         .map_or(1, |count| count.get())
         .clamp(1, 4)
@@ -47,14 +46,14 @@ pub(super) fn render(bytes: Vec<u8>, image_budget: usize) -> Outcome<Vec<Part>> 
             .collect()
     });
     let mut parts = Vec::new();
-    let mut image_bytes = 0;
-    for jpeg in encoded {
-        let jpeg = jpeg?;
-        image_bytes += jpeg.len().div_ceil(3) * 4 + "data:image/jpeg;base64,".len();
-        if image_bytes > image_budget {
-            return Err(context_limit());
+    for (index, jpeg) in encoded.into_iter().enumerate() {
+        if let Some(document) = &extracted
+            && let Ok(page_text) = document.extract_text(&[(index + 1) as u32])
+            && !page_text.trim().is_empty()
+        {
+            parts.push(text(page_text));
         }
-        parts.push(image("image/jpeg", &jpeg));
+        parts.push(image("image/jpeg", &jpeg?, detail));
     }
     if parts.is_empty() {
         return Err(Failure::document());
@@ -100,4 +99,53 @@ fn encode<'a>(
         )
         .map_err(|_| Failure::document())?;
     Ok(jpeg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{Document, Object, Stream, dictionary};
+
+    #[test]
+    fn a_pdf_with_twenty_one_pages_sends_each_page_and_its_text() -> anyhow::Result<()> {
+        let mut document = Document::with_version("1.5");
+        let pages = document.new_object_id();
+        let font = document.add_object(
+            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" },
+        );
+        let mut kids = Vec::new();
+        for number in 1..=21 {
+            let instructions = format!("BT /F1 9 Tf 5 15 Td (PAGE{number}) Tj ET");
+            let contents =
+                document.add_object(Stream::new(dictionary! {}, instructions.into_bytes()));
+            let page = document.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages,
+                "Contents" => contents,
+                "MediaBox" => vec![Object::Integer(0), Object::Integer(0), Object::Integer(160), Object::Integer(40)],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            });
+            kids.push(Object::Reference(page));
+        }
+        document.objects.insert(
+            pages,
+            dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 21 }.into(),
+        );
+        let catalog = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        document.trailer.set("Root", catalog);
+        let mut encoded = Vec::new();
+        document.save_to(&mut encoded)?;
+
+        let parts = render(encoded, Some(PdfDetail::High)).unwrap();
+        assert_eq!(parts.len(), 42);
+        for (index, pair) in parts.as_chunks::<2>().0.iter().enumerate() {
+            assert!(
+                matches!(&pair[0], Part::Text { text, .. } if text.trim() == format!("PAGE{}", index + 1))
+            );
+            assert!(
+                matches!(&pair[1], Part::ImageUrl { image_url } if image_url.detail.as_deref() == Some("high"))
+            );
+        }
+        Ok(())
+    }
 }

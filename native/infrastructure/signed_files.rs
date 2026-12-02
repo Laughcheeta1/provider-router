@@ -1,129 +1,75 @@
-//! Download signed objects directly from the approved application storage origins.
+//! Fetch externally hosted files without granting access to private networks.
 
 use crate::application::{
     failure::{Failure, Outcome},
-    files::{MAX_FILE_BYTES, file_too_large},
+    files::file_too_large,
 };
-use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
-use reqwest::{Client, Response, StatusCode, Url, dns};
+use reqwest::{Client, Response, Url, dns};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
-    time::Duration,
 };
-
-const ATTALID_STORAGE: &str = "storage.attalid.ai";
-const GOOGLE_STORAGE: &str = "storage.googleapis.com";
-const MAX_URL_LIFETIME_SECONDS: i64 = 3600;
 
 pub(super) struct SignedDownloads(Client);
 
 impl SignedDownloads {
     pub(super) fn new() -> Self {
         let client = Client::builder()
-            .https_only(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(PublicStorageDns))
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30))
+            .dns_resolver(Arc::new(PublicFileDns))
             .build()
             .expect("signed object HTTP client can be configured");
         Self(client)
     }
 
-    pub(super) async fn download(&self, url: &str, sha256: [u8; 32]) -> Outcome<Vec<u8>> {
-        let url = signed_url(url, Utc::now())?;
-        let response = self.0.get(url).send().await.map_err(download_failure)?;
-        read_object(response, sha256).await
+    pub(super) async fn download(
+        &self,
+        url: &str,
+        sha256: [u8; 32],
+        limit: usize,
+    ) -> Outcome<Vec<u8>> {
+        let response = self.fetch(url).await?;
+        read_object(response, Some(sha256), limit).await
+    }
+
+    pub(super) async fn fetch(&self, url: &str) -> Outcome<Response> {
+        self.0
+            .get(public_url(url)?)
+            .send()
+            .await
+            .map_err(|_| import_failed())
     }
 }
 
-fn signed_url(raw: &str, now: DateTime<Utc>) -> Outcome<Url> {
-    let authority = raw
-        .strip_prefix("https://")
-        .and_then(|rest| rest.split(['/', '?', '#']).next())
-        .ok_or_else(invalid_url)?;
-    if authority.is_empty()
-        || authority.contains('@')
-        || raw
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte == b' ' || byte == b'\\')
-    {
-        return Err(invalid_url());
-    }
+fn public_url(raw: &str) -> Outcome<Url> {
     let url = Url::parse(raw).map_err(|_| invalid_url())?;
-    let (prefix, algorithm) = match url.host_str() {
-        Some(ATTALID_STORAGE) => ("X-Amz", "AWS4-HMAC-SHA256"),
-        Some(GOOGLE_STORAGE) => ("X-Goog", "GOOG4-RSA-SHA256"),
-        _ => return Err(invalid_url()),
+    let public_host = match url.host() {
+        Some(url::Host::Domain(_)) => true,
+        Some(url::Host::Ipv4(ip)) => is_public(ip.into()),
+        Some(url::Host::Ipv6(ip)) => is_public(ip.into()),
+        None => false,
     };
-    let object_path = url.path().trim_start_matches('/').split_once('/');
-    if url.port_or_known_default() != Some(443)
+    if !matches!(url.scheme(), "http" | "https")
+        || !public_host
         || !url.username().is_empty()
         || url.password().is_some()
-        || url.fragment().is_some()
-        || !object_path.is_some_and(|(bucket, key)| !bucket.is_empty() && !key.is_empty())
     {
-        return Err(invalid_url());
-    }
-
-    let mut parameters = HashMap::new();
-    for (name, value) in url.query_pairs() {
-        if parameters.insert(name, value).is_some() {
-            return Err(invalid_url());
-        }
-    }
-    let value = |name| {
-        parameters
-            .get(format!("{prefix}-{name}").as_str())
-            .map(|value| value.as_ref())
-            .ok_or_else(invalid_url)
-    };
-    let signature = value("Signature")?;
-    let signature_length_valid = match url.host_str() {
-        Some(ATTALID_STORAGE) => signature.len() == 64,
-        _ => signature.len() >= 512 && signature.len().is_multiple_of(2),
-    };
-    if value("Algorithm")? != algorithm
-        || value("Credential")?.is_empty()
-        || value("SignedHeaders")? != "host"
-        || !signature_length_valid
-        || !signature.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(invalid_url());
-    }
-    let lifetime = value("Expires")?
-        .parse::<i64>()
-        .ok()
-        .filter(|seconds| (1..=MAX_URL_LIFETIME_SECONDS).contains(seconds))
-        .ok_or_else(invalid_url)?;
-    let date = value("Date")?;
-    let signed_at = NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ")
-        .map_err(|_| invalid_url())?
-        .and_utc();
-    // The provider verifies the signature, request method and exact object path.
-    if date.len() != 16 || now < signed_at || now - signed_at >= TimeDelta::seconds(lifetime) {
         return Err(invalid_url());
     }
     Ok(url)
 }
 
-struct PublicStorageDns;
+struct PublicFileDns;
 
-impl dns::Resolve for PublicStorageDns {
+impl dns::Resolve for PublicFileDns {
     fn resolve(&self, name: dns::Name) -> dns::Resolving {
         Box::pin(async move {
-            let host = name.as_str();
-            if !matches!(host, ATTALID_STORAGE | GOOGLE_STORAGE) {
-                return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
-            }
-            // Return the validated addresses to the connector for this lookup. TLS still uses
-            // the approved hostname, and the connector never resolves it again for this connection.
-            let addresses = public_destinations(tokio::net::lookup_host((host, 443)).await?)?;
+            // The connector uses these validated addresses without resolving the host again.
+            let addresses =
+                public_destinations(tokio::net::lookup_host((name.as_str(), 0)).await?)?;
             Ok(Box::new(addresses.into_iter()) as dns::Addrs)
         })
     }
@@ -162,20 +108,24 @@ fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-async fn read_object(mut response: Response, sha256: [u8; 32]) -> Outcome<Vec<u8>> {
-    if response.status() != StatusCode::OK {
+pub(super) async fn read_object(
+    mut response: Response,
+    sha256: Option<[u8; 32]>,
+    limit: usize,
+) -> Outcome<Vec<u8>> {
+    if !response.status().is_success() {
         return Err(import_failed());
     }
     if response
         .content_length()
-        .is_some_and(|length| length > MAX_FILE_BYTES as u64)
+        .is_some_and(|length| length > limit as u64)
     {
         return Err(file_too_large());
     }
     let mut bytes = Vec::new();
     let mut digest = Sha256::new();
-    while let Some(chunk) = response.chunk().await.map_err(download_failure)? {
-        if chunk.len() > MAX_FILE_BYTES - bytes.len() {
+    while let Some(chunk) = response.chunk().await.map_err(|_| import_failed())? {
+        if chunk.len() > limit - bytes.len() {
             return Err(file_too_large());
         }
         digest.update(&chunk);
@@ -184,7 +134,7 @@ async fn read_object(mut response: Response, sha256: [u8; 32]) -> Outcome<Vec<u8
     if bytes.is_empty() {
         return Err(import_failed());
     }
-    if <[u8; 32]>::from(digest.finalize()) != sha256 {
+    if sha256.is_some_and(|expected| <[u8; 32]>::from(digest.finalize()) != expected) {
         return Err(Failure::bad(
             "FILE_CHECKSUM_MISMATCH",
             "The downloaded file does not match the supplied SHA-256 checksum.",
@@ -196,27 +146,15 @@ async fn read_object(mut response: Response, sha256: [u8; 32]) -> Outcome<Vec<u8
 fn invalid_url() -> Failure {
     Failure::bad(
         "FILE_URL_INVALID",
-        "Supply a current signed HTTPS URL from approved file storage.",
+        "Supply a public HTTP or HTTPS file URL.",
     )
 }
 
 fn import_failed() -> Failure {
     Failure::provider(
         "FILE_IMPORT_FAILED",
-        "The signed file could not be downloaded from storage.",
+        "The file could not be downloaded from its URL.",
     )
-}
-
-fn download_failure(error: reqwest::Error) -> Failure {
-    if error.is_timeout() {
-        Failure::new(
-            504,
-            "FILE_IMPORT_TIMEOUT",
-            "The signed file download exceeded the Router's deadline.",
-        )
-    } else {
-        import_failed()
-    }
 }
 
 #[cfg(test)]
@@ -226,34 +164,21 @@ mod tests {
     use reqwest::Body;
 
     #[test]
-    fn accepts_current_storage_urls_and_rejects_other_destinations_and_signatures() {
-        let now = "2026-11-30T12:00:01Z".parse().unwrap();
-        let s3 = format!(
-            "https://{ATTALID_STORAGE}/bucket/a%20b.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=service%2Fscope&X-Amz-Date=20261130T120000Z&X-Amz-Expires=120&X-Amz-SignedHeaders=host&X-Amz-Signature={}",
-            "ab".repeat(32),
-        );
-        let gcs = s3
-            .replace(ATTALID_STORAGE, GOOGLE_STORAGE)
-            .replace("X-Amz", "X-Goog")
-            .replace("AWS4-HMAC-SHA256", "GOOG4-RSA-SHA256")
-            .replace(&"ab".repeat(32), &"ab".repeat(256));
-        for url in [&s3, &gcs] {
-            assert_eq!(signed_url(url, now).unwrap().as_str(), url);
+    fn permits_public_storage_hosts_without_provider_specific_signatures() {
+        for url in [
+            "https://files.example.org/a.txt?signature=opaque",
+            "https://other.example.net:8443/a.txt",
+            "http://files.example.org/a.txt",
+        ] {
+            assert_eq!(public_url(url).unwrap().as_str(), url);
         }
         for url in [
-            s3.replace("https:", "http:"),
-            s3.replace(ATTALID_STORAGE, "storage.attalid.ai.example.com"),
-            s3.replace(ATTALID_STORAGE, "127.0.0.1"),
-            s3.replace(ATTALID_STORAGE, "storage.attalid.ai:8443"),
-            s3.replace(ATTALID_STORAGE, "user:secret@storage.attalid.ai"),
-            s3.replace("X-Amz-Signature", "Other-Signature"),
-            s3.replace("Expires=120", "Expires=3601"),
-            s3.replace("Date=20261130", "Date=20261129"),
-            s3.replace("T120000Z", "T120002Z"),
-            format!("{s3}&X-Amz-Expires=120"),
-            format!("{s3}#fragment"),
+            "file:///tmp/file",
+            "http://127.0.0.1/a",
+            "https://[::1]/a",
+            "https://user:secret@example.org/a",
         ] {
-            assert_eq!(signed_url(&url, now).unwrap_err().code, "FILE_URL_INVALID");
+            assert_eq!(public_url(url).unwrap_err().code, "FILE_URL_INVALID");
         }
     }
 
@@ -301,19 +226,27 @@ mod tests {
             )
         };
         assert_eq!(
-            read_object(response(200), expected).await.unwrap(),
+            read_object(response(200), Some(expected), 100)
+                .await
+                .unwrap(),
             contents
         );
         assert_eq!(
-            read_object(response(200), [0; 32]).await.unwrap_err().code,
+            read_object(response(200), Some([0; 32]), 100)
+                .await
+                .unwrap_err()
+                .code,
             "FILE_CHECKSUM_MISMATCH"
         );
         assert_eq!(
-            read_object(response(302), expected).await.unwrap_err().code,
+            read_object(response(302), Some(expected), 100)
+                .await
+                .unwrap_err()
+                .code,
             "FILE_IMPORT_FAILED"
         );
 
-        let chunk = Bytes::from(vec![0; MAX_FILE_BYTES / 10]);
+        let chunk = Bytes::from(vec![0; 10]);
         let stream = futures_util::stream::iter(
             (0..11)
                 .map(|_| Ok::<_, io::Error>(chunk.clone()))
@@ -321,8 +254,11 @@ mod tests {
         );
         let oversized = Response::from(http::Response::new(Body::wrap_stream(stream)));
         assert_eq!(
-            read_object(oversized, expected).await.unwrap_err().code,
-            "FILE_REQUEST_LIMIT"
+            read_object(oversized, Some(expected), 100)
+                .await
+                .unwrap_err()
+                .code,
+            "file_too_large"
         );
     }
 }

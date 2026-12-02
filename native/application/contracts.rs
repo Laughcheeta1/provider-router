@@ -26,6 +26,10 @@ pub struct Request {
     pub session_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<bool>,
+    #[serde(skip_deserializing, skip_serializing_if = "Map::is_empty")]
+    pub provider_options: Map<String, Value>,
+    #[serde(skip)]
+    pub public_api: bool,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,6 +44,7 @@ pub enum Role {
 #[serde(deny_unknown_fields)]
 pub struct Message {
     pub role: Role,
+    #[serde(default)]
     pub content: Content,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
@@ -102,11 +107,12 @@ impl Message {
         }
     }
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Content {
     Text(String),
     Parts(Vec<Part>),
+    #[default]
     Null,
 }
 #[derive(Clone, Deserialize, Serialize)]
@@ -123,18 +129,57 @@ pub enum Part {
     ImageUrl {
         image_url: Image,
     },
+    InputAudio {
+        input_audio: Audio,
+    },
+    StoredImage {
+        file_id: String,
+        detail: Option<String>,
+    },
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Attachment {
-    Inline { filename: String, file_data: String },
-    Reference { file_id: String },
+    Inline {
+        filename: String,
+        file_data: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<PdfDetail>,
+    },
+    Reference {
+        file_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<PdfDetail>,
+    },
+    Remote {
+        file_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<PdfDetail>,
+    },
+}
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PdfDetail {
+    Auto,
+    Low,
+    High,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Image {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Audio {
+    pub data: String,
+    pub format: String,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Tool {
@@ -152,6 +197,7 @@ pub struct Function {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default)]
     pub parameters: Map<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
@@ -176,6 +222,8 @@ pub struct Invocation {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Format {
+    Text,
+    JsonObject,
     JsonSchema { json_schema: Schema },
 }
 #[derive(Clone, Deserialize, Serialize)]
@@ -183,6 +231,8 @@ pub enum Format {
 pub struct Schema {
     pub name: String,
     pub schema: Map<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
 }
@@ -217,26 +267,36 @@ impl Request {
             .iter()
             .any(|id| id.get_version_num() != 7)
             || self.model.is_empty()
-            || self.messages.is_empty()
+            || (self.messages.is_empty() && !self.public_api)
             || self.session_id.is_some_and(|id| id.get_version_num() != 7)
         {
             return Err(Failure::invalid());
         }
         if let Some(effort) = &self.reasoning_effort
-            && !model.reasoning_efforts.contains(effort)
+            && if self.public_api {
+                !matches!(
+                    effort.as_str(),
+                    "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                )
+            } else {
+                !model.reasoning_efforts.contains(effort)
+            }
         {
             return Err(Failure::bad(
                 "EFFORT_UNSUPPORTED",
                 "The selected reasoning effort is unavailable for this model.",
             ));
         }
-        if !self.tools.is_empty() && !model.tools {
+        if !self.public_api && !self.tools.is_empty() && !model.tools {
             return Err(Failure::bad(
                 "TOOLS_UNSUPPORTED",
                 "The selected model does not support tools.",
             ));
         }
-        if self.response_format.is_some() && !model.structured_output {
+        if !self.public_api
+            && matches!(self.response_format, Some(Format::JsonSchema { .. }))
+            && !model.structured_output
+        {
             return Err(Failure::bad(
                 "SCHEMA_UNSUPPORTED",
                 "The selected model does not support structured output.",
@@ -264,20 +324,27 @@ impl Request {
                                 Attachment::Inline {
                                     filename,
                                     file_data,
+                                    ..
                                 },
-                        } if matches!(message.role, Role::User)
+                        } if matches!(message.role, Role::User | Role::Tool)
                             && !filename.is_empty()
-                            && filename.chars().count() <= 255
                             && !file_data.is_empty() => {}
                         Part::File {
-                            file: Attachment::Reference { file_id },
-                        } if matches!(message.role, Role::User) => {
+                            file: Attachment::Reference { file_id, .. },
+                        } if matches!(message.role, Role::User | Role::Tool) => {
                             super::files::file_uuid(file_id)?;
                         }
+                        Part::File {
+                            file: Attachment::Remote { .. },
+                        } if matches!(message.role, Role::User | Role::Tool) => {}
+                        Part::ImageUrl { .. }
+                        | Part::InputAudio { .. }
+                        | Part::StoredImage { .. }
+                            if matches!(message.role, Role::User | Role::Tool) => {}
                         _ => {
                             return Err(Failure::bad(
                                 "MEDIA_UNSUPPORTED",
-                                "Only text and user document attachments are supported.",
+                                "The selected model or message role does not support this content.",
                             ));
                         }
                     }
@@ -431,7 +498,9 @@ impl Request {
                         "The provider requested an unavailable tool.",
                     )
                 })?;
-            if !valid_json(&tool.function().parameters, &function.arguments) {
+            if tool.function().strict == Some(true)
+                && !valid_json(&tool.function().parameters, &function.arguments)
+            {
                 return Err(Failure::provider(
                     "INVALID_TOOL_ARGUMENTS",
                     "The provider returned arguments outside the tool contract.",
@@ -439,6 +508,7 @@ impl Request {
             }
         }
         if let Some(Format::JsonSchema { json_schema }) = &self.response_format
+            && json_schema.strict == Some(true)
             && completion.tool_calls.is_empty()
             && !valid_json(&json_schema.schema, &completion.content)
         {
@@ -456,6 +526,7 @@ pub enum Choice {
     None,
     Required,
     Named(String),
+    Allowed,
 }
 pub fn parse_choice(value: &Value) -> Outcome<Choice> {
     match value.as_str() {
@@ -467,6 +538,15 @@ pub fn parse_choice(value: &Value) -> Outcome<Choice> {
             .filter(|name| !name.is_empty())
             .map(|name| Choice::Named(name.to_owned()))
             .ok_or_else(Failure::invalid),
+        _ if value["type"] == "allowed_tools"
+            && matches!(
+                value["allowed_tools"]["mode"].as_str(),
+                Some("auto" | "required")
+            )
+            && value["allowed_tools"]["tools"].is_array() =>
+        {
+            Ok(Choice::Allowed)
+        }
         _ => Err(Failure::invalid()),
     }
 }
@@ -491,5 +571,5 @@ fn valid_json(schema: &Map<String, Value>, instance: &str) -> bool {
     validator(schema).is_some_and(|validator| validator.is_valid(&instance))
 }
 pub fn has_file(message: &Message) -> bool {
-    matches!(&message.content, Content::Parts(parts) if parts.iter().any(|part| matches!(part, Part::File { .. })))
+    matches!(&message.content, Content::Parts(parts) if parts.iter().any(|part| matches!(part, Part::File { .. } | Part::StoredImage { .. })))
 }

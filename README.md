@@ -4,7 +4,7 @@ Provider Router is an MIT-licensed native terminal application that exposes your
 
 - Discover native Codex CLI installations and Windows WSL logins, then use an existing Codex subscription directly over HTTP.
 - Connect OpenRouter with your own API key and choose which providers, models, and reasoning efforts are available to other applications.
-- Send PDF, DOCX, text, Markdown, CSV, and XLSX attachments. The router extracts each document locally and adds it to the model request.
+- Send PDF attachments in Chat Completions, or documents and spreadsheets in Responses. The Router extracts documents locally and adds their content to the model request.
 - Issue revocable client keys, approve exact browser origins, and check connectivity without consuming inference usage.
 - Let Docker containers on the same Linux server reach the API through an optional listener on a private Docker bridge address alongside loopback.
 - Choose **Run on startup**, **Keep running after open**, or **Run only while open**. Foreground operation is also available with `provider-router serve`.

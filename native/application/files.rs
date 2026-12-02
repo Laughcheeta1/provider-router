@@ -1,27 +1,49 @@
 //! The upload and opaque file reference contracts used by inference.
 
 use super::failure::{Failure, Outcome};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_UPLOAD_FILE_BYTES: usize = 512_000_000;
+pub const MAX_BATCH_FILE_BYTES: usize = 200_000_000;
 pub const MAX_REQUEST_FILE_BYTES: usize = 50_000_000;
-// Allow for base64 expansion and the rest of the JSON inference request.
-pub const MAX_INFERENCE_BODY_BYTES: usize = 68 * 1024 * 1024;
-pub const MAX_UPLOAD_BODY_BYTES: usize = MAX_FILE_BYTES + 64 * 1024;
-pub const DEFAULT_EXPIRY_SECONDS: u64 = 3600;
+pub const MIN_EXPIRY_SECONDS: u64 = 3600;
 pub const MAX_EXPIRY_SECONDS: u64 = 30 * 24 * 3600;
 pub const FILE_NOT_FOUND: &str = "FILE_NOT_FOUND";
 
 pub struct Upload {
     pub filename: String,
     pub source: UploadSource,
-    pub expires_after_seconds: u64,
+    pub purpose: Purpose,
+    pub expires_after_seconds: Option<u64>,
 }
 
 pub enum UploadSource {
     Bytes(Vec<u8>),
     SignedUrl { url: String, sha256: [u8; 32] },
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    Assistants,
+    Batch,
+    #[serde(rename = "fine-tune")]
+    FineTune,
+    Vision,
+    #[default]
+    UserData,
+    Evals,
+}
+
+impl Purpose {
+    pub fn file_limit(self) -> usize {
+        if self == Self::Batch {
+            MAX_BATCH_FILE_BYTES
+        } else {
+            MAX_UPLOAD_FILE_BYTES
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -31,9 +53,33 @@ pub struct FileObject {
     pub bytes: usize,
     pub created_at: u64,
     pub filename: String,
-    pub purpose: &'static str,
-    pub expires_at: u64,
+    pub purpose: Purpose,
+    pub expires_at: Option<u64>,
     pub status: &'static str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileOrder {
+    Asc,
+    Desc,
+}
+
+#[derive(Deserialize)]
+pub struct FileListQuery {
+    pub after: Option<String>,
+    pub limit: Option<usize>,
+    pub order: Option<FileOrder>,
+    pub purpose: Option<Purpose>,
+}
+
+#[derive(Serialize)]
+pub struct FileList {
+    pub object: &'static str,
+    pub data: Vec<FileObject>,
+    pub first_id: Option<String>,
+    pub last_id: Option<String>,
+    pub has_more: bool,
 }
 
 pub fn file_uuid(id: &str) -> Outcome<Uuid> {
@@ -59,7 +105,15 @@ pub fn file_key_required() -> Failure {
 pub fn file_too_large() -> Failure {
     Failure::new(
         413,
-        "FILE_REQUEST_LIMIT",
-        "An attachment exceeds the supported file size.",
+        "file_too_large",
+        "The file exceeds the limit for its upload purpose.",
+    )
+}
+
+pub fn input_file_too_large() -> Failure {
+    Failure::new(
+        413,
+        "file_too_large",
+        "Each input file must be under 50 MB and input files may total at most 50 MB.",
     )
 }

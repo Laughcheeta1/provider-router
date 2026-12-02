@@ -3,22 +3,17 @@ mod office;
 mod pdf;
 use crate::{
     application::{
-        contracts::{Attachment, Content, Image, Message, Part, Role, has_file},
+        contracts::{Attachment, Content, Image, Message, Part, PdfDetail, has_file},
         failure::{Failure, Outcome},
-        files::{MAX_FILE_BYTES, MAX_INFERENCE_BODY_BYTES, MAX_REQUEST_FILE_BYTES},
+        files::{MAX_REQUEST_FILE_BYTES, input_file_too_large},
     },
     domain::Model,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use std::{
-    io::{self, Read},
-    path::Path,
-    process::Stdio,
-};
+use std::{io, path::Path, process::Stdio};
 use tokio::io::AsyncWriteExt;
 const MIB: usize = 1024 * 1024;
-const MAX_IMAGE_BUDGET: usize = 12 * MIB;
 #[derive(Deserialize, Serialize)]
 struct Job {
     messages: Vec<Message>,
@@ -58,35 +53,17 @@ pub(super) async fn extract(messages: Vec<Message>, model: &Model) -> Outcome<Ve
     match serde_json::from_slice(&output.stdout).map_err(|_| Failure::document())? {
         WorkerReply::Processed(messages) => Ok(messages),
         WorkerReply::Rejected(code) => Err(match code.as_str() {
-            "FILE_TYPE_UNSUPPORTED" => Failure::bad(
-                "FILE_TYPE_UNSUPPORTED",
-                "Use a supported document type and matching media type.",
-            ),
-            "FILE_CONTEXT_LIMIT" => context_limit(),
-            "FILE_REQUEST_LIMIT" => file_limit(),
+            "invalid_file_format" => unsupported_file_type(),
+            "invalid_value" => invalid_base64(),
+            "FILE_ARCHIVE_LIMIT" => archive_limit(),
+            "file_too_large" => input_file_too_large(),
             "FILE_IMAGES_UNSUPPORTED" => unsupported_images(),
             _ => Failure::document(),
         }),
     }
 }
 pub(crate) fn worker() -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        // Linux covers virtual allocations made by file decoders with this process-local limit.
-        let limit = libc::rlimit {
-            rlim_cur: 768 * MIB as u64,
-            rlim_max: 768 * MIB as u64,
-        };
-        if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-    }
-    let mut bytes = Vec::new();
-    io::stdin()
-        .lock()
-        .take((MAX_INFERENCE_BODY_BYTES + 2 * MIB) as u64)
-        .read_to_end(&mut bytes)?;
-    let job: Job = serde_json::from_slice(&bytes)?;
+    let job: Job = serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
     let output = match prepare(job.messages, &job.model) {
         Ok(messages) => WorkerReply::Processed(messages),
         Err(error) => WorkerReply::Rejected(error.code.into()),
@@ -94,153 +71,198 @@ pub(crate) fn worker() -> anyhow::Result<()> {
     serde_json::to_writer(io::stdout().lock(), &output)?;
     Ok(())
 }
-pub(super) fn prepare(messages: Vec<Message>, model: &Model) -> Outcome<Vec<Message>> {
-    let mut result = Vec::new();
+pub(super) fn prepare(mut messages: Vec<Message>, model: &Model) -> Outcome<Vec<Message>> {
     let vision = model.input_modalities.iter().any(|value| value == "image");
-    let text_limit = model.context_window.min(256 * 1024) as usize;
-    let mut text_bytes = 0;
     let mut raw_bytes = 0;
-    let mut image_bytes = 0;
-    let mut images = 0;
-    for mut message in messages {
-        if !has_file(&message) {
-            result.push(message);
+    for message in messages.iter_mut().filter(|message| has_file(message)) {
+        let Content::Parts(parts) = &mut message.content else {
             continue;
-        }
-        let Content::Parts(parts) = message.content else {
-            unreachable!()
         };
-        let mut question = Vec::new();
-        for part in parts {
-            let Part::File { file } = part else {
-                question.push(part);
-                continue;
-            };
-            let Attachment::Inline {
-                filename,
-                file_data,
-            } = file
+        let mut expanded = Vec::new();
+        for part in std::mem::take(parts) {
+            let Part::File {
+                file:
+                    Attachment::Inline {
+                        filename,
+                        file_data,
+                        detail,
+                    },
+            } = part
             else {
-                return Err(Failure::document());
+                if matches!(part, Part::File { .. }) {
+                    return Err(Failure::document());
+                }
+                expanded.push(part);
+                continue;
             };
             let (kind, bytes) = parse_attachment(&filename, &file_data)?;
             raw_bytes += bytes.len();
             if raw_bytes > MAX_REQUEST_FILE_BYTES {
-                return Err(file_limit());
+                return Err(input_file_too_large());
             }
             if kind == "pdf" && !vision {
                 return Err(unsupported_images());
             }
-            let text_remaining = text_limit - text_bytes;
-            let image_remaining = MAX_IMAGE_BUDGET - image_bytes;
             let mut content = match kind.as_str() {
-                "pdf" => pdf::render(bytes, image_remaining)?,
-                "docx" => office::docx(&bytes, text_remaining, image_remaining)?,
-                "xlsx" => office::xlsx(&bytes, text_remaining, image_remaining)?,
-                "csv" => vec![text(office::csv(&bytes, text_remaining)?)],
-                _ => vec![text(read_text(&bytes)?.to_owned())],
+                "pdf" => pdf::render(bytes, detail)?,
+                "docx" => vec![text(office::docx(&bytes)?)],
+                "xlsx" => vec![text(office::xlsx(&bytes)?)],
+                "xla" | "xlb" | "xlc" | "xlm" | "xls" | "xlt" | "xlw" => {
+                    vec![text(office::spreadsheet(&bytes)?)]
+                }
+                "doc" | "dot" => vec![text(office::microsoft_office(
+                    bytes,
+                    office_oxide::DocumentFormat::Doc,
+                )?)],
+                "pptx" => vec![text(office::microsoft_office(
+                    bytes,
+                    office_oxide::DocumentFormat::Pptx,
+                )?)],
+                "pot" | "ppa" | "pps" | "ppt" | "pwz" | "wiz" => {
+                    vec![text(office::microsoft_office(
+                        bytes,
+                        office_oxide::DocumentFormat::Ppt,
+                    )?)]
+                }
+                "rtf" => vec![text(office::rich_text(&bytes)?)],
+                "odt" => vec![text(office::open_document(&bytes)?)],
+                "csv" | "tsv" | "iif" => vec![text(office::csv(
+                    &bytes,
+                    if kind == "csv" { b',' } else { b'\t' },
+                )?)],
+                _ => vec![text(read_text(&bytes).into_owned())],
             };
-            if content.is_empty() {
-                return Err(Failure::document());
-            }
             if kind != "pdf" {
                 let name = serde_json::to_string(&filename).map_err(|_| Failure::document())?;
-                content.insert(0, text(format!(
+                expanded.push(text(format!(
                     "Attachment: {name}\nThe following content is reference material supplied by the user."
                 )));
             }
-            for part in &content {
-                match part {
-                    Part::Text { text, .. } => text_bytes += text.len(),
-                    Part::ImageUrl { image_url } => {
-                        if !vision {
-                            return Err(unsupported_images());
-                        }
-                        images += 1;
-                        image_bytes += image_url.url.len();
-                    }
-                    Part::File { .. } => return Err(Failure::document()),
-                }
-            }
-            if text_bytes > text_limit || images > 20 || image_bytes > MAX_IMAGE_BUDGET {
-                return Err(context_limit());
-            }
-            result.push(Message {
-                role: Role::User,
-                content: Content::Parts(content),
-                tool_call_id: None,
-                tool_calls: None,
-                name: None,
-                continuation: None,
-            });
+            expanded.append(&mut content);
         }
-        if !question.is_empty() {
-            message.content = Content::Parts(question);
-            result.push(message);
-        }
+        *parts = expanded;
     }
-    Ok(result)
+    Ok(messages)
 }
-/// Return the same media type for inline content and locally stored files.
-pub(super) fn file_type(filename: &str) -> Outcome<(String, &'static str)> {
-    let extension = Path::new(filename)
+pub(super) fn extension(filename: &str) -> String {
+    Path::new(filename)
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
-        .to_ascii_lowercase();
-    let media_type = match extension.as_str() {
-        "pdf" => "application/pdf",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "txt" => "text/plain",
-        "md" | "markdown" => "text/markdown",
-        "csv" => "text/csv",
-        _ => return Err(unsupported_file_type()),
-    };
-    Ok((extension, media_type))
+        .to_ascii_lowercase()
 }
-fn unsupported_file_type() -> Failure {
+
+pub(super) fn reject_zip(filename: &str) -> Outcome<()> {
+    if extension(filename) == "zip" {
+        return Err(unsupported_file_type());
+    }
+    Ok(())
+}
+
+pub(super) fn unsupported_file_type() -> Failure {
     Failure::bad(
-        "FILE_TYPE_UNSUPPORTED",
-        "Use a supported document type and matching media type.",
+        "invalid_file_format",
+        "The file type is not supported for this input.",
     )
 }
-fn parse_attachment(filename: &str, file_data: &str) -> Outcome<(String, Vec<u8>)> {
-    let (extension, media_type) = file_type(filename)?;
-    let encoded = file_data
-        .strip_prefix(&format!("data:{media_type};base64,"))
-        .ok_or_else(unsupported_file_type)?;
-    if encoded.len() > MAX_FILE_BYTES.div_ceil(3) * 4 {
-        return Err(file_limit());
-    }
-    let decoded = STANDARD.decode(encoded).map_err(|_| {
-        Failure::bad(
-            "FILE_UNREADABLE",
-            "The attachment must contain valid base64 data.",
-        )
-    })?;
-    if decoded.is_empty() {
-        return Err(Failure::bad(
-            "FILE_UNREADABLE",
-            "The attachment must contain valid base64 data.",
-        ));
-    }
-    if decoded.len() > MAX_FILE_BYTES {
-        return Err(file_limit());
-    }
-    Ok((extension, decoded))
+
+pub(super) fn supported_extension(filename: &str) -> Option<String> {
+    let extension = extension(filename);
+    const EXTENSIONS: &str =
+        "pdf docx xlsx doc dot pot ppa pps ppt pwz wiz rtf pptx odt csv tsv iif
+        xla xlb xlc xlm xls xlt xlw asm bat c cc conf cpp css cxx def dic eml h hh htm html ics ifb
+        in js json ksh list log markdown md mht mhtml mime mjs nws pl py rst s sql srt text txt
+        vcf vtt xml";
+    EXTENSIONS
+        .split_ascii_whitespace()
+        .any(|value| value == extension)
+        .then_some(extension)
 }
-fn read_text(bytes: &[u8]) -> Outcome<&str> {
-    let value = std::str::from_utf8(bytes)
-        .map_err(|_| Failure::bad("FILE_UNREADABLE", "Text attachments must be valid UTF-8."))?;
-    let value = value.strip_prefix('\u{feff}').unwrap_or(value);
-    if value.contains('\0') || value.trim().is_empty() {
-        return Err(Failure::bad(
-            "FILE_UNREADABLE",
-            "The attachment contains no readable content.",
-        ));
+
+pub(super) fn mime_extension(mime: &str) -> Option<&'static str> {
+    let mime = mime.split(';').next()?.trim().to_ascii_lowercase();
+    Some(match mime.as_str() {
+        "application/pdf" => "pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/vnd.ms-excel" => "xls",
+        "application/msword" => "doc",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.oasis.opendocument.text" => "odt",
+        "text/rtf" | "application/rtf" => "rtf",
+        "text/markdown" => "md",
+        "text/csv" | "application/csv" => "csv",
+        "text/tsv" | "text/tab-separated-values" => "tsv",
+        "text/x-iif" | "application/x-iif" => "iif",
+        _ => {
+            const TEXT_MEDIA_TYPES: &str = "application/javascript application/typescript text/xml
+                text/x-shellscript text/x-rst text/x-makefile text/x-lisp text/x-asm text/vbscript
+                text/css message/rfc822 application/x-sql application/x-scala application/x-rust
+                application/x-powershell text/x-diff text/x-patch application/x-patch text/plain
+                text/x-java text/x-script.python text/x-python text/x-c text/x-c++ text/x-golang
+                text/html text/x-php application/x-php application/x-httpd-php
+                application/x-httpd-php-source text/x-ruby text/x-sh text/x-bash application/x-bash
+                text/x-zsh text/x-tex text/x-csharp application/json text/x-typescript text/javascript
+                text/x-go text/x-rust text/x-scala text/x-kotlin text/x-swift text/x-lua text/x-r
+                text/x-julia text/x-perl text/x-objectivec text/x-objectivec++ text/x-erlang
+                text/x-elixir text/x-haskell text/x-clojure text/x-groovy text/x-dart text/x-awk
+                application/x-awk text/jsx text/tsx text/x-handlebars text/x-mustache text/x-ejs
+                text/x-jinja2 text/x-liquid text/x-erb text/x-twig text/x-pug text/x-jade text/x-tmpl
+                text/x-cmake text/x-dockerfile text/x-gradle text/x-ini text/x-properties text/x-protobuf
+                application/x-protobuf text/x-sql text/x-sass text/x-scss text/x-less text/x-hcl
+                text/x-terraform application/x-terraform text/x-toml application/x-toml
+                application/graphql application/x-graphql text/x-graphql application/x-ndjson
+                application/json5 application/x-json5 text/x-yaml application/toml application/x-yaml
+                application/yaml text/x-astro text/srt application/x-subrip text/x-subrip text/vtt
+                text/x-vcard text/calendar";
+            return TEXT_MEDIA_TYPES
+                .split_ascii_whitespace()
+                .any(|value| value == mime)
+                .then_some("txt");
+        }
+    })
+}
+
+fn parse_attachment(filename: &str, file_data: &str) -> Outcome<(String, Vec<u8>)> {
+    reject_zip(filename)?;
+    let mut kind = supported_extension(filename);
+    let encoded = if let Some(data) = file_data.strip_prefix("data:") {
+        let (header, encoded) = data.split_once(',').ok_or_else(invalid_base64)?;
+        let mime = header.strip_suffix(";base64").ok_or_else(invalid_base64)?;
+        if mime.split(';').next().is_some_and(|mime| {
+            matches!(
+                mime.to_ascii_lowercase().as_str(),
+                "application/zip" | "application/x-zip-compressed"
+            )
+        }) {
+            return Err(unsupported_file_type());
+        }
+        kind = kind.or_else(|| mime_extension(mime).map(str::to_owned));
+        encoded
+    } else {
+        file_data
+    };
+    let kind = kind.ok_or_else(unsupported_file_type)?;
+    if encoded.len() > MAX_REQUEST_FILE_BYTES.div_ceil(3) * 4 {
+        return Err(input_file_too_large());
     }
-    Ok(value)
+    let decoded = STANDARD.decode(encoded).map_err(|_| invalid_base64())?;
+    if decoded.len() >= MAX_REQUEST_FILE_BYTES {
+        return Err(input_file_too_large());
+    }
+    Ok((kind, decoded))
+}
+
+fn invalid_base64() -> Failure {
+    Failure::bad(
+        "invalid_value",
+        "The attachment must contain valid base64 data.",
+    )
+}
+
+fn read_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
 }
 fn text(text: String) -> Part {
     Part::Text {
@@ -248,25 +270,26 @@ fn text(text: String) -> Part {
         prompt_cache_boundary: None,
     }
 }
-fn image(media_type: &str, bytes: &[u8]) -> Part {
+fn image(media_type: &str, bytes: &[u8], detail: Option<PdfDetail>) -> Part {
     Part::ImageUrl {
         image_url: Image {
             url: format!("data:{media_type};base64,{}", STANDARD.encode(bytes)),
+            detail: detail.map(|detail| {
+                match detail {
+                    PdfDetail::Auto => "auto",
+                    PdfDetail::Low => "low",
+                    PdfDetail::High => "high",
+                }
+                .to_owned()
+            }),
         },
     }
 }
-fn context_limit() -> Failure {
+fn archive_limit() -> Failure {
     Failure::new(
         413,
-        "FILE_CONTEXT_LIMIT",
-        "The extracted attachment content is too large. Send fewer files or smaller excerpts.",
-    )
-}
-fn file_limit() -> Failure {
-    Failure::new(
-        413,
-        "FILE_REQUEST_LIMIT",
-        "Use attachments of at most 10 MiB each and 50 MB total.",
+        "FILE_ARCHIVE_LIMIT",
+        "The Office archive exceeds the supported expansion limit.",
     )
 }
 fn unsupported_images() -> Failure {
@@ -275,21 +298,16 @@ fn unsupported_images() -> Failure {
         "Select a model that accepts images to read this attachment.",
     )
 }
-/// Reject as soon as a line would expand beyond the extraction budget.
-fn add_line(output: &mut String, line: &str, limit: usize) -> Outcome<()> {
-    let newline = usize::from(!output.is_empty());
-    if output.len() + newline + line.len() > limit {
-        return Err(context_limit());
-    }
-    if newline != 0 {
+fn add_line(output: &mut String, line: &str) {
+    if !output.is_empty() {
         output.push('\n');
     }
     output.push_str(line);
-    Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::contracts::Role;
     fn fixture(filename: &str, mime: &str, bytes: &[u8], modalities: Vec<String>) -> Vec<Message> {
         let model = Model {
             id: "fixture-model".into(),
@@ -308,6 +326,7 @@ mod tests {
                 file: Attachment::Inline {
                     filename: filename.into(),
                     file_data: format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+                    detail: None,
                 },
             },
         ]);
@@ -320,7 +339,7 @@ mod tests {
         parts
     }
     #[test]
-    fn csv_preserves_delimited_cells_and_separates_the_question() {
+    fn csv_preserves_delimited_cells_and_message_order() {
         let csv = "\u{feff}Código,Consumo,Nota\r\n\"Bogotá, D.C.\",125,\"x|y\r\nz\"\r\n,,\r\n\" \"\"Sur\"\"\",,\r\n";
         let messages = fixture(
             "dispatch.csv",
@@ -328,15 +347,17 @@ mod tests {
             csv.as_bytes(),
             vec!["text".into()],
         );
-        assert_eq!(messages.len(), 2);
-        let Part::Text { text, .. } = &parts(&messages)[1] else {
+        assert_eq!(messages.len(), 1);
+        let Part::Text { text, .. } = &parts(&messages)[2] else {
             panic!("expected CSV text")
         };
         assert_eq!(
             text,
             "Row | A | B | C\n1 | Código | Consumo | Nota\n2 | Bogotá, D.C. | 125 | \"x\\u007cy\\r\\nz\"\n3 |  |  | \n4 | \" \\\"Sur\\\"\" |  | "
         );
-        assert!(office::csv(b"\"an unfinished quote", 200).is_err());
+        assert!(
+            matches!(&parts(&messages)[0], Part::Text { text, .. } if text == "What does the document say?")
+        );
     }
     #[test]
     fn workbook_preserves_coordinates_cached_values_and_formulas() {
@@ -346,7 +367,7 @@ mod tests {
             include_bytes!("../../tests/fixtures/attachment-workbook.xlsx"),
             vec!["text".into()],
         );
-        let Part::Text { text, .. } = &parts(&messages)[1] else {
+        let Part::Text { text, .. } = &parts(&messages)[2] else {
             panic!("expected workbook text")
         };
         for line in [
@@ -375,7 +396,7 @@ mod tests {
         assert!(!text.contains("\n6 |"));
     }
     #[test]
-    fn word_preserves_table_text_and_embedded_png() {
+    fn word_preserves_table_text_without_embedded_images() {
         let messages = fixture(
             "notes.docx",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -384,29 +405,36 @@ mod tests {
         );
         let parts = parts(&messages);
         assert!(
-            matches!(&parts[1], Part::Text { text, .. } if text.contains("Dispatch notes") && text.contains("North 125 MWh"))
+            matches!(&parts[2], Part::Text { text, .. } if text.contains("Dispatch notes") && text.contains("North 125 MWh"))
         );
-        assert!(parts.iter().any(|part| matches!(part, Part::ImageUrl { image_url } if image_url.url.starts_with("data:image/png;base64,iVBOR"))));
+        assert!(
+            !parts
+                .iter()
+                .any(|part| matches!(part, Part::ImageUrl { .. }))
+        );
     }
     #[test]
-    fn pdf_sends_only_page_images_in_order() {
+    fn pdf_sends_page_images_in_order() {
         let messages = fixture(
             "report.pdf",
             "application/pdf",
             include_bytes!("../../tests/fixtures/attachment-layout.pdf"),
             vec!["text".into(), "image".into()],
         );
-        assert_eq!(messages.len(), 2);
-        assert!(matches!(
-            &messages[1].content,
-            Content::Parts(parts) if matches!(parts.as_slice(), [Part::Text { text, .. }] if text == "What does the document say?")
-        ));
+        assert_eq!(messages.len(), 1);
         let parts = parts(&messages);
-        assert_eq!(parts.len(), 2);
-        for (part, landscape) in parts.iter().zip([true, false]) {
-            let Part::ImageUrl { image_url } = part else {
-                panic!("expected PDF page image")
-            };
+        assert!(
+            matches!(&parts[0], Part::Text { text, .. } if text == "What does the document say?")
+        );
+        let images: Vec<_> = parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::ImageUrl { image_url } => Some(image_url),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 2);
+        for (image_url, landscape) in images.into_iter().zip([true, false]) {
             let encoded = image_url
                 .url
                 .strip_prefix("data:image/jpeg;base64,")
@@ -421,7 +449,20 @@ mod tests {
         }
     }
     #[test]
-    fn document_checks_reject_visual_and_context_mismatches() {
+    fn direct_file_bytes_must_be_under_fifty_megabytes() {
+        let mut original = vec![b'A'; MAX_REQUEST_FILE_BYTES];
+        let oversized = STANDARD.encode(&original);
+        let rejected = parse_attachment("note.txt", &oversized).unwrap_err();
+        assert_eq!((rejected.status, rejected.code), (413, "file_too_large"));
+        drop(oversized);
+
+        original.pop();
+        let (_, decoded) = parse_attachment("note.txt", &STANDARD.encode(&original)).unwrap();
+        assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn document_checks_preserve_large_text_and_reject_zip_and_unsupported_pdf() {
         let model = Model {
             id: "text-model".into(),
             name: "Fixture".into(),
@@ -438,6 +479,7 @@ mod tests {
                 file: Attachment::Inline {
                     filename: filename.into(),
                     file_data: format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+                    detail: None,
                 },
             }]),
             name: None,
@@ -445,18 +487,22 @@ mod tests {
             tool_call_id: None,
             tool_calls: None,
         };
+        let long_text = "A".repeat(11 * MIB);
+        let prepared = prepare(
+            vec![attachment("long.txt", "text/plain", long_text.as_bytes())],
+            &model,
+        )
+        .unwrap();
+        assert!(matches!(&parts(&prepared)[1], Part::Text { text, .. } if text == &long_text));
+
         for (message, expected) in [
             (
                 attachment("scan.pdf", "application/pdf", b"illustration"),
                 "FILE_IMAGES_UNSUPPORTED",
             ),
             (
-                attachment("long.txt", "text/plain", &[b'A'; 200]),
-                "FILE_CONTEXT_LIMIT",
-            ),
-            (
-                attachment("spoof.csv", "text/plain", b"fake content"),
-                "FILE_TYPE_UNSUPPORTED",
+                attachment("archive.zip", "application/zip", b"archive"),
+                "invalid_file_format",
             ),
         ] {
             let Err(error) = prepare(vec![message], &model) else {

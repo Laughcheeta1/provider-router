@@ -42,7 +42,7 @@ In another terminal, run `provider-router --data-dir DIRECTORY status` with the 
 
 The automated tests use synthetic inputs and synthetic provider responses. The API tests exercise standard Chat Completions and Responses, request validation, local authentication, browser origins, documents, and streaming response formats. For an authorized live Codex run, use a dedicated Router profile, an existing Codex CLI login, one exposed model from the catalog, and a synthetic prompt.
 
-The fixture folder contains a PDF with a rotated scanned page, a workbook with cell addresses and formulas, and a Word document with embedded images. The expected scan identifier is `SCAN-ONLY-583` and the expected value at `Dispatch!D4` is `250`. These fixtures can also be used for an authorized live vision smoke test. To validate extraction without calling a provider, send the intended request to `POST /v1/attachment-checks`.
+The fixture folder contains a PDF with a rotated scanned page, a workbook with cell addresses and formulas, and a Word document with embedded images for checking text-only extraction. The expected scan identifier is `SCAN-ONLY-583` and the expected value at `Dispatch!D4` is `250`. These fixtures can also be used for an authorized live vision smoke test. To validate extraction without calling a provider, send the intended request to `POST /v1/attachment-checks`.
 
 For local startup verification on Linux, use an isolated profile and the generated systemd user unit. Verify start, stop, and cleanup. Starting at system boot before the account signs in also requires user lingering.
 

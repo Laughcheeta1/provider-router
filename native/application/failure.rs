@@ -51,18 +51,11 @@ impl Failure {
     pub fn cancelled() -> Self {
         Self::new(499, "CANCELLED", "The inference request was cancelled.")
     }
-    pub fn router_timeout() -> Self {
-        Self::new(
-            504,
-            "ROUTER_TIMEOUT",
-            "The inference request exceeded the Router's deadline.",
-        )
-    }
     pub fn document() -> Self {
         Self::new(
             422,
             "FILE_UNREADABLE",
-            "The attachment could not be extracted within the supported document limits.",
+            "The attachment could not be extracted.",
         )
     }
 }

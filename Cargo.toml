@@ -36,10 +36,13 @@ http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 jsonschema = { version = "0.30", default-features = false }
+lopdf = { version = "0.38", default-features = false }
+office_oxide = { version = "0.1.17", default-features = false }
 quick-xml = "0.40"
 ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 ring = "0.17"
+rtf-parser = { version = "0.5", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -51,6 +54,7 @@ toml = "0.9"
 url = "2"
 uuid = { version = "1", features = ["serde", "v7"] }
 zip = { version = "7", default-features = false, features = ["deflate"] }
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

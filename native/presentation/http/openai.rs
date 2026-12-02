@@ -1,9 +1,9 @@
 //! Translate the supported OpenAI request shapes and produce standard SDK envelopes.
 
 use crate::application::contracts::{
-    Attachment, Choice, Completion, Content, Continuation, ContinuationState, Format, Function,
-    Invocation, Message, Part, Request, Role, Schema, Tool, ToolCall, is_compaction_item,
-    parse_choice,
+    Attachment, Completion, Content, Continuation, ContinuationState, Format, Function, Image,
+    Invocation, Message, Part, PdfDetail, Request, Role, Schema, Tool, ToolCall,
+    is_compaction_item,
 };
 use crate::application::failure::{Failure, Outcome};
 use crate::domain::Connection;
@@ -13,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -58,7 +58,7 @@ struct StreamOptions {
 #[serde(deny_unknown_fields)]
 struct Responses {
     model: String,
-    input: Input,
+    input: Option<Input>,
     instructions: Option<String>,
     #[serde(default)]
     tools: Vec<FlatTool>,
@@ -82,12 +82,15 @@ enum FlatTool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Text {
-    format: FlatFormat,
+    format: Option<FlatFormat>,
+    verbosity: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum FlatFormat {
+    Text,
+    JsonObject,
     JsonSchema(Schema),
 }
 
@@ -95,6 +98,10 @@ enum FlatFormat {
 #[serde(deny_unknown_fields)]
 struct Reasoning {
     effort: Option<String>,
+    summary: Option<String>,
+    generate_summary: Option<String>,
+    context: Option<String>,
+    mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -132,7 +139,7 @@ enum HistoryCall {
 enum HistoryOutput {
     FunctionCallOutput {
         call_id: String,
-        output: String,
+        output: HistoryContent,
         #[serde(rename = "id")]
         _id: Option<String>,
     },
@@ -171,6 +178,13 @@ enum HistoryPart {
         filename: Option<String>,
         file_data: Option<String>,
         file_id: Option<String>,
+        file_url: Option<String>,
+        detail: Option<PdfDetail>,
+    },
+    InputImage {
+        image_url: Option<String>,
+        file_id: Option<String>,
+        detail: Option<String>,
     },
 }
 
@@ -182,22 +196,53 @@ impl HistoryPart {
                 text,
                 prompt_cache_boundary: None,
             }),
+            Self::InputImage {
+                image_url: Some(url),
+                file_id: None,
+                detail,
+            } => Ok(Part::ImageUrl {
+                image_url: Image { url, detail },
+            }),
+            Self::InputImage {
+                file_id: Some(file_id),
+                image_url: None,
+                detail,
+            } => Ok(Part::StoredImage { file_id, detail }),
+            Self::InputImage { .. } => Err(Failure::invalid()),
             Self::InputFile {
                 filename: Some(filename),
                 file_data: Some(file_data),
                 file_id: None,
+                file_url: None,
+                detail,
             } => Ok(Part::File {
                 file: Attachment::Inline {
                     filename,
                     file_data,
+                    detail,
                 },
             }),
             Self::InputFile {
                 filename: None,
                 file_data: None,
                 file_id: Some(file_id),
+                file_url: None,
+                detail,
             } => Ok(Part::File {
-                file: Attachment::Reference { file_id },
+                file: Attachment::Reference { file_id, detail },
+            }),
+            Self::InputFile {
+                filename,
+                file_data: None,
+                file_id: None,
+                file_url: Some(file_url),
+                detail,
+            } => Ok(Part::File {
+                file: Attachment::Remote {
+                    file_url,
+                    filename,
+                    detail,
+                },
             }),
             Self::InputFile { .. } => Err(Failure::invalid()),
         }
@@ -206,15 +251,73 @@ impl HistoryPart {
 
 pub(super) fn decode(
     surface: Surface,
-    value: Value,
+    mut value: Value,
     connections: &[Connection],
     request_id: Uuid,
 ) -> Outcome<OpenAi> {
+    let mut provider_options = Map::new();
+    let fields = value.as_object_mut().ok_or_else(Failure::invalid)?;
+    let supported: &[&str] = match surface {
+        Surface::Chat => &[
+            "max_tokens",
+            "max_completion_tokens",
+            "n",
+            "temperature",
+            "top_p",
+            "stop",
+            "frequency_penalty",
+            "presence_penalty",
+            "logit_bias",
+            "logprobs",
+            "top_logprobs",
+            "seed",
+            "prediction",
+            "verbosity",
+            "metadata",
+            "user",
+            "safety_identifier",
+            "service_tier",
+            "prompt_cache_key",
+            "prompt_cache_options",
+            "prompt_cache_retention",
+            "moderation",
+            "audio",
+            "modalities",
+            "web_search_options",
+            "functions",
+            "function_call",
+        ],
+        Surface::Responses => &[
+            "max_output_tokens",
+            "max_tool_calls",
+            "temperature",
+            "top_p",
+            "top_logprobs",
+            "truncation",
+            "include",
+            "metadata",
+            "user",
+            "safety_identifier",
+            "service_tier",
+            "moderation",
+            "access_programs",
+            "image",
+            "prompt_cache_key",
+            "prompt_cache_options",
+            "prompt_cache_retention",
+            "stream_options",
+        ],
+    };
+    for &key in supported {
+        if let Some(option) = fields.remove(key) {
+            provider_options.insert(key.to_owned(), option);
+        }
+    }
     match surface {
         Surface::Chat => {
             let input: Chat = serde_json::from_value(value).map_err(|_| Failure::invalid())?;
             let (connection_id, model) = select(&input.model, connections)?;
-            let tools = active_tools(input.tools, &input.tool_choice)?;
+            let tools = input.tools;
             Ok(OpenAi {
                 model: format!("{connection_id}/{model}"),
                 request: Request {
@@ -229,6 +332,8 @@ pub(super) fn decode(
                     parallel_tool_calls: input.parallel_tool_calls,
                     session_id: None,
                     compaction: None,
+                    provider_options,
+                    public_api: true,
                 },
                 stream: input.stream,
                 usage: input
@@ -244,34 +349,66 @@ pub(super) fn decode(
                 return Err(Failure::invalid());
             }
             let (connection_id, model) = select(&input.model, connections)?;
-            let compaction = remove_compaction_trigger(&mut input.input)?;
-            let mut messages = match input.provider_router_messages {
+            let mut history_input = input
+                .input
+                .take()
+                .unwrap_or_else(|| Input::History(Vec::new()));
+            let compaction = remove_compaction_trigger(&mut history_input)?;
+            let messages = match input.provider_router_messages {
                 Some(messages) => messages,
-                None => history(input.input, connection_id, &model)?,
+                None => history(history_input, connection_id, &model)?,
             };
             if let Some(instructions) = input.instructions {
-                messages.insert(0, Message::text(Role::System, instructions));
+                provider_options.insert("instructions".to_owned(), json!(instructions));
             }
-            let tool_choice = input.tool_choice.map(|choice| {
-                if choice["type"] == "function" {
-                    json!({"type":"function", "function":{"name":choice["name"]}})
-                } else {
-                    choice
+            let tool_choice = input
+                .tool_choice
+                .map(|choice| match choice["type"].as_str() {
+                    Some("function") => {
+                        json!({"type":"function", "function":{"name":choice["name"]}})
+                    }
+                    Some("allowed_tools") => json!({
+                        "type":"allowed_tools",
+                        "allowed_tools": {"mode":choice["mode"],"tools":choice["tools"]},
+                    }),
+                    _ => choice,
+                });
+            let tools = input
+                .tools
+                .into_iter()
+                .map(|FlatTool::Function(function)| Tool::Function { function })
+                .collect();
+            if let Some(verbosity) = input.text.as_ref().and_then(|text| text.verbosity.as_ref()) {
+                provider_options.insert("verbosity".to_owned(), json!(verbosity));
+            }
+            if let Some(reasoning) = input.reasoning.as_ref() {
+                let options: Map<String, Value> = [
+                    (
+                        "summary",
+                        reasoning
+                            .summary
+                            .as_ref()
+                            .or(reasoning.generate_summary.as_ref()),
+                    ),
+                    ("context", reasoning.context.as_ref()),
+                    ("mode", reasoning.mode.as_ref()),
+                ]
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| (key.to_owned(), json!(value))))
+                .collect();
+                if !options.is_empty() {
+                    provider_options.insert("reasoning_options".to_owned(), Value::Object(options));
                 }
-            });
-            let tools = active_tools(
+            }
+            let response_format =
                 input
-                    .tools
-                    .into_iter()
-                    .map(|FlatTool::Function(function)| Tool::Function { function })
-                    .collect(),
-                &tool_choice,
-            )?;
-            let response_format = input.text.map(
-                |Text {
-                     format: FlatFormat::JsonSchema(json_schema),
-                 }| Format::JsonSchema { json_schema },
-            );
+                    .text
+                    .and_then(|text| text.format)
+                    .map(|format| match format {
+                        FlatFormat::Text => Format::Text,
+                        FlatFormat::JsonObject => Format::JsonObject,
+                        FlatFormat::JsonSchema(json_schema) => Format::JsonSchema { json_schema },
+                    });
             Ok(OpenAi {
                 model: format!("{connection_id}/{model}"),
                 request: Request {
@@ -286,6 +423,8 @@ pub(super) fn decode(
                     parallel_tool_calls: input.parallel_tool_calls,
                     session_id: input.session_id,
                     compaction: compaction.then_some(true),
+                    provider_options,
+                    public_api: true,
                 },
                 stream: input.stream,
                 usage: true,
@@ -323,18 +462,6 @@ fn select(name: &str, connections: &[Connection]) -> Outcome<(Uuid, String)> {
     Ok(choice)
 }
 
-fn active_tools(mut tools: Vec<Tool>, choice: &Option<Value>) -> Outcome<Vec<Tool>> {
-    if choice
-        .as_ref()
-        .map(parse_choice)
-        .transpose()?
-        .is_some_and(|choice| matches!(choice, Choice::None))
-    {
-        tools.clear();
-    }
-    Ok(tools)
-}
-
 fn remove_compaction_trigger(input: &mut Input) -> Outcome<bool> {
     let Input::History(items) = input else {
         return Ok(false);
@@ -349,7 +476,7 @@ fn remove_compaction_trigger(input: &mut Input) -> Outcome<bool> {
             && item.as_object().is_some_and(|fields| fields.len() == 1)
         {
             compact = true;
-        } else if !is_compaction_item(item) {
+        } else if !is_compaction_item(item) && item["type"] != "reasoning" {
             return Err(Failure::invalid());
         }
     }
@@ -381,11 +508,22 @@ fn history(input: Input, connection_id: Uuid, model: &str) -> Outcome<Vec<Messag
                 InputItem::Output(HistoryOutput::FunctionCallOutput {
                     call_id, output, ..
                 }) => {
-                    let mut message = Message::text(Role::Tool, output);
+                    let mut message = Message::text(Role::Tool, String::new());
+                    message.content = match output {
+                        HistoryContent::Text(text) => Content::Text(text),
+                        HistoryContent::Parts(parts) => Content::Parts(
+                            parts
+                                .into_iter()
+                                .map(HistoryPart::into_part)
+                                .collect::<Outcome<_>>()?,
+                        ),
+                    };
                     message.tool_call_id = Some(call_id);
                     Ok(message)
                 }
-                InputItem::Native(item) if is_compaction_item(&item) => {
+                InputItem::Native(item)
+                    if is_compaction_item(&item) || item["type"] == "reasoning" =>
+                {
                     let mut message = Message::text(Role::Assistant, String::new());
                     message.continuation = Some(Continuation {
                         connection_id,
@@ -533,8 +671,18 @@ pub(super) fn response(input: &OpenAi, completion: &Completion) -> Response {
                     "arguments":function.arguments,"status":"completed"})
             }));
             let mut choice = input.request.tool_choice.clone().unwrap_or(json!("auto"));
-            if choice.is_object() {
-                choice = json!({"type":"function","name":choice["function"]["name"]});
+            match choice["type"].as_str() {
+                Some("function") => {
+                    choice = json!({"type":"function","name":choice["function"]["name"]})
+                }
+                Some("allowed_tools") => {
+                    choice = json!({
+                        "type":"allowed_tools",
+                        "mode":choice["allowed_tools"]["mode"],
+                        "tools":choice["allowed_tools"]["tools"],
+                    })
+                }
+                _ => {}
             }
             let tools: Vec<_> = input
                 .request
@@ -690,7 +838,7 @@ mod tests {
             json!({
                 "model": "test-model",
                 "input": "Synthetic question",
-                "tools": [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]
+                "tools": [{"type": "function", "name": "lookup", "strict": true, "parameters": {"type": "object"}}]
             }),
             std::slice::from_ref(&connection),
             request_id,
@@ -742,7 +890,7 @@ mod tests {
             json!({
                 "model": "test-model",
                 "input": "Synthetic question",
-                "text": {"format": {"type": "json_schema", "name": "answer", "schema": {"type": "object"}}}
+                "text": {"format": {"type": "json_schema", "name": "answer", "strict": true, "schema": {"type": "object"}}}
             }),
             std::slice::from_ref(&connection),
             request_id,
@@ -787,12 +935,12 @@ mod tests {
                 let payload = if tool {
                     json!({
                         "model": model.id, "input": "Question",
-                        "tools": [{"type": "function", "name": "lookup", "parameters": schema}],
+                        "tools": [{"type": "function", "name": "lookup", "strict": true, "parameters": schema}],
                     })
                 } else {
                     json!({
                         "model": model.id, "input": "Question",
-                        "text": {"format": {"type": "json_schema", "name": "answer", "schema": schema}},
+                        "text": {"format": {"type": "json_schema", "name": "answer", "strict": true, "schema": schema}},
                     })
                 };
                 let request = decode(

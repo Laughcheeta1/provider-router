@@ -400,7 +400,7 @@ async fn applies_shared_client_and_network_settings_to_the_running_api() -> Resu
     };
     assert_eq!(import("note.txt").send().await?.status(), 401);
     for (filename, code) in [
-        ("../note.txt", "INVALID_REQUEST"),
+        ("archive.zip", "invalid_file_format"),
         ("note.txt", "FILE_URL_INVALID"),
     ] {
         let rejected = import(filename).bearer_auth(token).send().await?;

@@ -1,11 +1,12 @@
 //! Store temporary attachments under the local Router profile.
 
 use crate::application::{
-    contracts::{Attachment, Content, Message, Part},
+    contracts::{Attachment, Content, Image, Message, Part},
     failure::{Failure, Outcome},
     files::{
-        DEFAULT_EXPIRY_SECONDS, FileObject, MAX_EXPIRY_SECONDS, MAX_FILE_BYTES,
-        MAX_REQUEST_FILE_BYTES, file_key_required, file_not_found, file_too_large, file_uuid,
+        FileList, FileListQuery, FileObject, FileOrder, MAX_EXPIRY_SECONDS, MAX_REQUEST_FILE_BYTES,
+        MAX_UPLOAD_FILE_BYTES, MIN_EXPIRY_SECONDS, Purpose, file_key_required, file_not_found,
+        file_too_large, file_uuid, input_file_too_large,
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -28,7 +29,9 @@ struct StoredFile {
     filename: String,
     bytes: usize,
     created_at: u64,
-    expires_at: u64,
+    expires_at: Option<u64>,
+    #[serde(default)]
+    purpose: Purpose,
 }
 
 impl FileStore {
@@ -55,15 +58,16 @@ impl FileStore {
         owner: Uuid,
         filename: String,
         bytes: Vec<u8>,
-        expires_after_seconds: u64,
+        purpose: Purpose,
+        expires_after_seconds: Option<u64>,
     ) -> Outcome<FileObject> {
         if bytes.is_empty() {
             return Err(Failure::invalid());
         }
-        if bytes.len() > MAX_FILE_BYTES {
+        if bytes.len() > purpose.file_limit() {
             return Err(file_too_large());
         }
-        validate_upload(&filename, expires_after_seconds)?;
+        validate_upload(&filename, purpose, expires_after_seconds)?;
         let mut dir = fs::DirBuilder::new();
         dir.recursive(true);
         #[cfg(unix)]
@@ -79,7 +83,10 @@ impl FileStore {
             filename,
             bytes: bytes.len(),
             created_at,
-            expires_at: created_at + expires_after_seconds,
+            expires_at: expires_after_seconds
+                .or((purpose == Purpose::Batch).then_some(MAX_EXPIRY_SECONDS))
+                .map(|seconds| created_at + seconds),
+            purpose,
         };
         let mut temp =
             tempfile::NamedTempFile::new_in(&self.0).map_err(|_| storage_unavailable())?;
@@ -91,16 +98,81 @@ impl FileStore {
             .map_err(|_| storage_unavailable())?;
         temp.persist_noclobber(self.path(id))
             .map_err(|_| storage_unavailable())?;
-        Ok(FileObject {
-            id: format!("file-{id}"),
-            object: "file",
-            bytes: record.bytes,
-            created_at: record.created_at,
-            filename: record.filename,
-            purpose: "user_data",
-            expires_at: record.expires_at,
-            status: "processed",
+        Ok(record.into_object(id))
+    }
+
+    pub(super) fn list(&self, owner: Uuid, query: FileListQuery) -> Outcome<FileList> {
+        let limit = query.limit.unwrap_or(10_000);
+        if !(1..=10_000).contains(&limit) {
+            return Err(Failure::invalid());
+        }
+        let cursor = query.after.as_deref().map(file_uuid).transpose()?;
+        let mut files = Vec::new();
+        match fs::read_dir(&self.0) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(file_io)?;
+                    let path = entry.path();
+                    let Some(id) = path
+                        .file_stem()
+                        .filter(|_| path.extension().is_some_and(|ext| ext == "upload"))
+                        .and_then(|stem| stem.to_str())
+                        .and_then(|stem| Uuid::parse_str(stem).ok())
+                    else {
+                        continue;
+                    };
+                    match self.open_owned(owner, id) {
+                        Ok((record, _))
+                            if query
+                                .purpose
+                                .is_none_or(|purpose| purpose == record.purpose) =>
+                        {
+                            files.push((record.created_at, id, record));
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.status == 404 => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(file_io(error)),
+        }
+        files.sort_unstable_by_key(|(created_at, id, _)| (*created_at, *id));
+        if !matches!(query.order, Some(FileOrder::Asc)) {
+            files.reverse();
+        }
+        let start = match cursor {
+            Some(cursor) => files
+                .iter()
+                .position(|(_, id, _)| *id == cursor)
+                .map(|index| index + 1)
+                .ok_or_else(file_not_found)?,
+            None => 0,
+        };
+        let has_more = files.len() - start > limit;
+        let data: Vec<_> = files
+            .into_iter()
+            .skip(start)
+            .take(limit)
+            .map(|(_, id, record)| record.into_object(id))
+            .collect();
+        Ok(FileList {
+            object: "list",
+            first_id: data.first().map(|file| file.id.clone()),
+            last_id: data.last().map(|file| file.id.clone()),
+            data,
+            has_more,
         })
+    }
+
+    pub(super) fn retrieve(&self, owner: Uuid, id: Uuid) -> Outcome<FileObject> {
+        Ok(self.open_owned(owner, id)?.0.into_object(id))
+    }
+
+    pub(super) fn content(&self, owner: Uuid, id: Uuid) -> Outcome<Vec<u8>> {
+        let (record, reader) = self.open_owned(owner, id)?;
+        read_content(&record, reader)
     }
 
     pub(super) fn delete(&self, owner: Uuid, id: Uuid) -> Outcome<()> {
@@ -113,6 +185,7 @@ impl FileStore {
         &self,
         owner: Option<Uuid>,
         mut messages: Vec<Message>,
+        pdf_only: bool,
     ) -> Outcome<Vec<Message>> {
         let mut bytes_total = 0;
         for message in &mut messages {
@@ -120,47 +193,50 @@ impl FileStore {
                 continue;
             };
             for part in parts {
+                if let Part::StoredImage { file_id, detail } = part {
+                    let owner = owner.ok_or_else(file_key_required)?;
+                    let (record, reader) = self.open_owned(owner, file_uuid(file_id)?)?;
+                    let mime = match super::documents::extension(&record.filename).as_str() {
+                        "jpg" | "jpeg" => "image/jpeg",
+                        "png" => "image/png",
+                        "gif" => "image/gif",
+                        "webp" => "image/webp",
+                        _ => return Err(super::documents::unsupported_file_type()),
+                    };
+                    let bytes = read_content(&record, reader)?;
+                    *part = Part::ImageUrl {
+                        image_url: Image {
+                            url: format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+                            detail: detail.take(),
+                        },
+                    };
+                    continue;
+                }
                 let Part::File { file } = part else {
                     continue;
                 };
-                let file_id = match file {
-                    Attachment::Reference { file_id } => file_id,
-                    Attachment::Inline { file_data, .. } => {
-                        if let Some((_, encoded)) = file_data.split_once(";base64,") {
-                            // Reserve space before rehydrating references. Extraction still
-                            // validates the actual inline MIME and decodes the original.
-                            let padding = encoded
-                                .bytes()
-                                .rev()
-                                .take_while(|byte| *byte == b'=')
-                                .take(2)
-                                .count();
-                            bytes_total += (encoded.len() / 4 * 3).saturating_sub(padding);
-                            if bytes_total > MAX_REQUEST_FILE_BYTES {
-                                return Err(file_too_large());
-                            }
-                        }
+                let (file_id, detail) = match file {
+                    Attachment::Reference { file_id, detail } => (file_id, *detail),
+                    Attachment::Inline { filename, .. } if pdf_only => {
+                        require_pdf(filename)?;
                         continue;
                     }
+                    _ => continue,
                 };
                 let owner = owner.ok_or_else(file_key_required)?;
                 let (record, reader) = self.open_owned(owner, file_uuid(file_id)?)?;
+                if pdf_only {
+                    require_pdf(&record.filename)?;
+                }
                 bytes_total += record.bytes;
-                if bytes_total > MAX_REQUEST_FILE_BYTES {
-                    return Err(file_too_large());
+                if record.bytes >= MAX_REQUEST_FILE_BYTES || bytes_total > MAX_REQUEST_FILE_BYTES {
+                    return Err(input_file_too_large());
                 }
-                let mut bytes = Vec::with_capacity(record.bytes);
-                reader
-                    .take((record.bytes + 1) as u64)
-                    .read_to_end(&mut bytes)
-                    .map_err(file_io)?;
-                if bytes.len() != record.bytes {
-                    return Err(storage_unavailable());
-                }
-                let (_, mime) = super::documents::file_type(&record.filename)?;
+                let bytes = read_content(&record, reader)?;
                 *file = Attachment::Inline {
                     filename: record.filename,
-                    file_data: format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+                    file_data: STANDARD.encode(bytes),
+                    detail,
                 };
             }
         }
@@ -174,10 +250,10 @@ impl FileStore {
     fn open_owned(&self, owner: Uuid, id: Uuid) -> Outcome<(StoredFile, BufReader<File>)> {
         let mut reader = BufReader::new(File::open(self.path(id)).map_err(file_io)?);
         let record = read_metadata(&mut reader).map_err(file_io)?;
-        if record.owner != owner || record.expires_at <= now() {
+        if record.owner != owner || record.expires_at.is_some_and(|expiry| expiry <= now()) {
             return Err(file_not_found());
         }
-        if record.bytes == 0 || record.bytes > MAX_FILE_BYTES {
+        if record.bytes == 0 || record.bytes > MAX_UPLOAD_FILE_BYTES {
             return Err(storage_unavailable());
         }
         Ok((record, reader))
@@ -194,8 +270,9 @@ impl FileStore {
                 .is_some_and(|extension| extension == "upload")
             {
                 if let Ok(file) = File::open(&path)
-                    && read_metadata(&mut BufReader::new(file))
-                        .is_ok_and(|record| record.expires_at <= timestamp)
+                    && read_metadata(&mut BufReader::new(file)).is_ok_and(|record| {
+                        record.expires_at.is_some_and(|expiry| expiry <= timestamp)
+                    })
                 {
                     let _ = fs::remove_file(path);
                 }
@@ -211,7 +288,7 @@ impl FileStore {
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs()
-                            .saturating_add(DEFAULT_EXPIRY_SECONDS)
+                            .saturating_add(MIN_EXPIRY_SECONDS)
                             <= timestamp
                     })
             {
@@ -221,23 +298,68 @@ impl FileStore {
     }
 }
 
-pub(super) fn validate_upload(filename: &str, expires_after_seconds: u64) -> Outcome<()> {
+impl StoredFile {
+    fn into_object(self, id: Uuid) -> FileObject {
+        FileObject {
+            id: format!("file-{id}"),
+            object: "file",
+            bytes: self.bytes,
+            created_at: self.created_at,
+            filename: self.filename,
+            purpose: self.purpose,
+            expires_at: self.expires_at,
+            status: "processed",
+        }
+    }
+}
+
+fn read_content(record: &StoredFile, reader: BufReader<File>) -> Outcome<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(record.bytes);
+    reader
+        .take((record.bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(file_io)?;
+    if bytes.len() != record.bytes {
+        return Err(storage_unavailable());
+    }
+    Ok(bytes)
+}
+
+fn require_pdf(filename: &str) -> Outcome<()> {
+    if super::documents::extension(filename) == "pdf" {
+        Ok(())
+    } else {
+        Err(super::documents::unsupported_file_type())
+    }
+}
+
+pub(super) fn validate_upload(
+    filename: &str,
+    purpose: Purpose,
+    expires_after_seconds: Option<u64>,
+) -> Outcome<()> {
     if filename.trim().is_empty()
-        || filename.chars().count() > 255
-        || filename.chars().any(char::is_control)
-        || filename.contains(['/', '\\'])
-        || !(DEFAULT_EXPIRY_SECONDS..=MAX_EXPIRY_SECONDS).contains(&expires_after_seconds)
+        || expires_after_seconds
+            .is_some_and(|seconds| !(MIN_EXPIRY_SECONDS..=MAX_EXPIRY_SECONDS).contains(&seconds))
     {
         return Err(Failure::invalid());
     }
-    super::documents::file_type(filename)?;
+    super::documents::reject_zip(filename)?;
+    if matches!(purpose, Purpose::Batch | Purpose::FineTune)
+        && !super::documents::extension(filename).eq("jsonl")
+    {
+        return Err(Failure::bad(
+            "invalid_file_format",
+            "Upload a JSONL file for this purpose.",
+        ));
+    }
     Ok(())
 }
 
 fn read_metadata(reader: &mut BufReader<File>) -> io::Result<StoredFile> {
-    // File contents follow the bounded, single-line JSON metadata without base64 inflation.
+    // The file body follows the single-line JSON metadata.
     let mut header = Vec::new();
-    reader.take(8192).read_until(b'\n', &mut header)?;
+    reader.read_until(b'\n', &mut header)?;
     if !header.ends_with(b"\n") {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
@@ -285,7 +407,8 @@ mod tests {
                 owner,
                 "note.txt".to_owned(),
                 b"Read this from the retained file.".to_vec(),
-                3600,
+                Purpose::UserData,
+                Some(3600),
             )
             .unwrap();
         let request = || {
@@ -298,13 +421,14 @@ mod tests {
                 Part::File {
                     file: Attachment::Reference {
                         file_id: created.id.clone(),
+                        detail: None,
                     },
                 },
             ]);
             vec![message]
         };
         for client in [None, Some(foreign)] {
-            let error = reopened.resolve(client, request()).err().unwrap();
+            let error = reopened.resolve(client, request(), false).err().unwrap();
             assert_eq!(error.status, if client.is_some() { 404 } else { 401 });
         }
         let model = Model {
@@ -319,21 +443,21 @@ mod tests {
         };
         let prepare = || {
             let history = (0..6).flat_map(|_| request()).collect();
-            let hydrated = reopened.resolve(Some(owner), history).unwrap();
+            let hydrated = reopened.resolve(Some(owner), history, false).unwrap();
             super::super::documents::prepare(hydrated, &model).unwrap()
         };
         let first_result = serde_json::to_value(prepare())?;
         assert_eq!(first_result, serde_json::to_value(prepare())?);
-        assert_eq!(first_result.as_array().unwrap().len(), 12);
+        assert_eq!(first_result.as_array().unwrap().len(), 6);
         assert_eq!(
-            first_result[0]["content"][1]["text"],
+            first_result[0]["content"][2]["text"],
             "Read this from the retained file."
         );
-        assert_eq!(first_result[1]["content"][0]["text"], "What is in it?");
-        reopened.sweep(created.expires_at);
+        assert_eq!(first_result[0]["content"][0]["text"], "What is in it?");
+        reopened.sweep(created.expires_at.unwrap());
         assert_eq!(
             reopened
-                .resolve(Some(owner), request())
+                .resolve(Some(owner), request(), false)
                 .err()
                 .unwrap()
                 .status,

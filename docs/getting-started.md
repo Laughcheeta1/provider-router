@@ -24,7 +24,7 @@ The account's profile is stored in the OS configuration directory under `provide
 
 ## Queue document extraction
 
-In **API access**, leave **Simultaneous extractions** empty for unlimited extraction, the default. Enter a positive number to limit how many requests can extract documents at once. Additional admitted requests wait in order until a slot is free. Changes apply while Router is running. The API's usual request limits and deadlines still apply.
+In **API access**, leave **Simultaneous extractions** empty for unlimited extraction, the default. Enter a positive number to limit how many requests can extract documents at once. Additional admitted requests wait in order until a slot is free. Changes apply while Router is running. The API's file-size limits still apply.
 
 Use `provider-router network set --document-extraction-limit 2` to set a limit or `provider-router network set --clear-document-extraction-limit` to return to unlimited extraction.
 

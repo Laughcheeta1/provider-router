@@ -2,29 +2,13 @@
 
 use crate::application::{
     failure::{Failure, Outcome},
-    files::{DEFAULT_EXPIRY_SECONDS, MAX_FILE_BYTES, Upload, UploadSource, file_too_large},
+    files::{MAX_UPLOAD_FILE_BYTES, Purpose, Upload, UploadSource, file_too_large},
 };
 use axum::extract::{
     FromRequest, Multipart, Request,
     multipart::{Field, MultipartError},
 };
-use std::time::Duration;
-
-const MAX_SIGNED_URL_BYTES: usize = 8 * 1024;
-
-pub(super) async fn upload(request: Request, timeout: Duration) -> Outcome<Upload> {
-    tokio::time::timeout(timeout, decode(request))
-        .await
-        .map_err(|_| {
-            Failure::new(
-                408,
-                "REQUEST_TIMEOUT",
-                "The file upload took too long to read.",
-            )
-        })?
-}
-
-async fn decode(request: Request) -> Outcome<Upload> {
+pub(super) async fn upload(request: Request) -> Outcome<Upload> {
     let mut multipart = Multipart::from_request(request, &()).await.map_err(|_| {
         Failure::bad(
             "INVALID_UPLOAD",
@@ -35,39 +19,41 @@ async fn decode(request: Request) -> Outcome<Upload> {
     let mut url = None;
     let mut filename = None;
     let mut sha256 = None;
-    let mut purpose = false;
+    let mut purpose = None;
     let mut anchor = false;
     let mut expires_after = None;
     while let Some(field) = multipart.next_field().await.map_err(multipart_failure)? {
         match field.name() {
             Some("file") if file.is_none() => {
                 let filename = field.file_name().ok_or_else(Failure::invalid)?.to_owned();
-                let bytes = field.bytes().await.map_err(multipart_failure)?;
-                if bytes.len() > MAX_FILE_BYTES {
-                    return Err(file_too_large());
+                let mut field = field;
+                let mut bytes = Vec::new();
+                while let Some(chunk) = field.chunk().await.map_err(multipart_failure)? {
+                    if chunk.len() > MAX_UPLOAD_FILE_BYTES - bytes.len() {
+                        return Err(file_too_large());
+                    }
+                    bytes.extend_from_slice(&chunk);
                 }
-                file = Some((filename, bytes.to_vec()));
+                file = Some((filename, bytes));
             }
             Some("file_url") if url.is_none() => {
-                url = Some(text_field(field, MAX_SIGNED_URL_BYTES).await?);
+                url = Some(text_field(field).await?);
             }
             Some("filename") if filename.is_none() => {
-                filename = Some(text_field(field, 255 * 4).await?);
+                filename = Some(text_field(field).await?);
             }
             Some("sha256") if sha256.is_none() => {
                 let mut digest = [0; 32];
-                hex::decode_to_slice(text_field(field, 64).await?, &mut digest)
+                hex::decode_to_slice(text_field(field).await?, &mut digest)
                     .map_err(|_| Failure::invalid())?;
                 sha256 = Some(digest);
             }
-            Some("purpose") if !purpose => {
-                if field.text().await.map_err(multipart_failure)? != "user_data" {
-                    return Err(Failure::bad(
-                        "FILE_PURPOSE_UNSUPPORTED",
-                        "Router accepts files with purpose user_data.",
-                    ));
-                }
-                purpose = true;
+            Some("purpose") if purpose.is_none() => {
+                let value = text_field(field).await?;
+                purpose = Some(
+                    serde_json::from_value::<Purpose>(serde_json::Value::String(value))
+                        .map_err(|_| Failure::invalid())?,
+                );
             }
             Some("expires_after[anchor]") if !anchor => {
                 if field.text().await.map_err(multipart_failure)? != "created_at" {
@@ -88,7 +74,8 @@ async fn decode(request: Request) -> Outcome<Upload> {
             _ => return Err(Failure::invalid()),
         }
     }
-    if !purpose || anchor != expires_after.is_some() {
+    let purpose = purpose.ok_or_else(Failure::invalid)?;
+    if anchor != expires_after.is_some() {
         return Err(Failure::invalid());
     }
     let (filename, source) = match (file, url, filename, sha256) {
@@ -101,18 +88,16 @@ async fn decode(request: Request) -> Outcome<Upload> {
     Ok(Upload {
         filename,
         source,
-        expires_after_seconds: expires_after.unwrap_or(DEFAULT_EXPIRY_SECONDS),
+        purpose,
+        expires_after_seconds: expires_after,
     })
 }
 
-async fn text_field(field: Field<'_>, limit: usize) -> Outcome<String> {
+async fn text_field(field: Field<'_>) -> Outcome<String> {
     if field.file_name().is_some() {
         return Err(Failure::invalid());
     }
     let bytes = field.bytes().await.map_err(multipart_failure)?;
-    if bytes.len() > limit {
-        return Err(Failure::invalid());
-    }
     String::from_utf8(bytes.to_vec()).map_err(|_| Failure::invalid())
 }
 
@@ -161,11 +146,11 @@ mod tests {
             ("expires_after[anchor]", "created_at"),
             ("expires_after[seconds]", "864000"),
         ];
-        let upload = decode(multipart(&fields, false)).await.unwrap();
-        assert_eq!(upload.filename, "note.txt");
-        assert_eq!(upload.expires_after_seconds, 864000);
+        let result = upload(multipart(&fields, false)).await.unwrap();
+        assert_eq!(result.filename, "note.txt");
+        assert_eq!(result.expires_after_seconds, Some(864000));
         assert!(
-            matches!(upload.source, UploadSource::SignedUrl { url: actual, sha256 } if actual == url && sha256 == [0xab; 32])
+            matches!(result.source, UploadSource::SignedUrl { url: actual, sha256 } if actual == url && sha256 == [0xab; 32])
         );
 
         let invalid_digest = [
@@ -180,7 +165,7 @@ mod tests {
             multipart(&fields[..5], false),
             multipart(&invalid_digest, false),
         ] {
-            assert!(matches!(decode(request).await, Err(error) if error.code == "INVALID_REQUEST"));
+            assert!(matches!(upload(request).await, Err(error) if error.code == "INVALID_REQUEST"));
         }
     }
 }
