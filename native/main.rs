@@ -18,6 +18,12 @@ struct Cli {
     /// Store settings and credentials in a dedicated account-private directory.
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
+    /// Stop Provider Router, remove its startup registration, and uninstall this executable.
+    #[arg(long)]
+    uninstall: bool,
+    /// Also remove Provider Router data from the selected profile.
+    #[arg(long, requires = "uninstall")]
+    delete_user_data: bool,
     #[command(subcommand)]
     command: Option<commands::Command>,
 }
@@ -36,17 +42,31 @@ fn main() -> Result<()> {
 #[tokio::main]
 async fn application() -> Result<()> {
     let cli = Cli::parse();
-    if cli.command.is_none() {
+    ensure!(
+        !cli.uninstall || cli.command.is_none(),
+        "--uninstall cannot be combined with a subcommand."
+    );
+    if cli.command.is_none() && !cli.uninstall {
         ensure!(
             std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
             "Open provider-router in an interactive terminal, or run provider-router --help."
         );
     }
 
-    let profile = Profile::open(
+    let profile_dir = Profile::directory(
         cli.data_dir
             .or_else(|| std::env::var_os("PROVIDER_ROUTER_DATA_DIR").map(PathBuf::from)),
     )?;
+    if cli.uninstall {
+        return infrastructure::installer::uninstall_app(profile_dir, cli.delete_user_data).await;
+    }
+    // The Windows package uninstaller may run after the public command has removed the profile.
+    if matches!(cli.command, Some(commands::Command::InternalUninstall))
+        && !profile_dir.join("router.json").try_exists()?
+    {
+        return Ok(());
+    }
+    let profile = Profile::open(Some(profile_dir))?;
     if !matches!(
         &cli.command,
         Some(

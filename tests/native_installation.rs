@@ -173,6 +173,69 @@ async fn fresh_install_and_live_upgrade_preserve_settings_and_startup() -> Resul
 }
 
 #[tokio::test]
+async fn public_uninstall_stops_the_router_and_preserves_profile_data() -> Result<()> {
+    let install = Installation::new()?;
+    install.set_unused_port()?;
+    success(&install.setup()?)?;
+    let before = install.settings()?;
+    let _running = install.serve()?;
+    install.wait_for_endpoint().await?;
+
+    success(
+        &install
+            .command(&install.executable)
+            .arg("--uninstall")
+            .output()?,
+    )?;
+
+    assert!(!install.executable.exists());
+    assert!(install.status()?["endpoint"].is_null());
+    assert_eq!(install.settings()?, before);
+    let startup = install.config.join("systemd/user");
+    assert_eq!(
+        fs::read_dir(startup.join("default.target.wants"))?.count(),
+        0
+    );
+    assert_eq!(fs::read_dir(startup)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn dev_uninstall_can_delete_router_data_from_a_custom_profile() -> Result<()> {
+    let install = Installation::new()?;
+    fs::create_dir_all(install.executable.parent().unwrap())?;
+    fs::copy(BIN, &install.executable)?;
+    success(
+        &install
+            .command(&install.executable)
+            .args(["startup", "startup"])
+            .output()?,
+    )?;
+    fs::create_dir(install.profile.join("files"))?;
+    fs::write(install.profile.join("files/stored.upload"), b"upload")?;
+    fs::write(install.profile.join("personal.txt"), b"keep me")?;
+
+    let missing_uninstall = install
+        .command(&install.executable)
+        .arg("--delete-user-data")
+        .output()?;
+    assert!(!missing_uninstall.status.success());
+    assert!(install.profile.join("router.json").exists());
+
+    success(
+        &install
+            .command(&install.executable)
+            .args(["--uninstall", "--delete-user-data"])
+            .output()?,
+    )?;
+    assert!(!install.executable.exists());
+    let mut remaining = fs::read_dir(&install.profile)?;
+    assert_eq!(remaining.next().unwrap()?.file_name(), "personal.txt");
+    assert!(remaining.next().is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn unsuccessful_upgrade_restores_the_previous_executable_and_service() -> Result<()> {
     let install = Installation::new()?;
     install.set_unused_port()?;

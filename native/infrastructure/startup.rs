@@ -28,8 +28,8 @@ pub fn register_if_enabled_at(profile: &Profile, executable: &Path) -> Result<()
 }
 
 pub fn unregister(profile: &Profile, executable: &Path) -> Result<()> {
-    use management::SettingsRepository;
-    profile.inspect_settings(|_| configure(profile, executable, false))
+    let _lock = profile.write_lock()?;
+    configure(profile, executable, false)
 }
 
 fn configure(profile: &Profile, executable: &Path, enable: bool) -> Result<()> {

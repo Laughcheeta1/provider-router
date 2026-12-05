@@ -33,13 +33,16 @@ pub struct Profile {
     vault: Arc<OnceLock<[u8; 32]>>,
 }
 impl Profile {
-    pub fn open(dir: Option<PathBuf>) -> Result<Self> {
-        let dir = match dir {
+    pub fn directory(dir: Option<PathBuf>) -> Result<PathBuf> {
+        Ok(match dir {
             Some(dir) => dir,
             None => dirs::config_dir()
                 .context("Could not locate the account settings directory.")?
                 .join("provider-router-rust"),
-        };
+        })
+    }
+    pub fn open(dir: Option<PathBuf>) -> Result<Self> {
+        let dir = Self::directory(dir)?;
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -213,7 +216,7 @@ impl Profile {
         let key = self.vault_key(create)?;
         Ok(*self.vault.get_or_init(|| key))
     }
-    fn write_lock(&self) -> Result<File> {
+    pub(super) fn write_lock(&self) -> Result<File> {
         let file = private_file(&self.dir.join("settings.lock"))?;
         fs2::FileExt::lock_exclusive(&file).context("Could not lock the router settings.")?;
         Ok(file)
@@ -243,12 +246,16 @@ impl Profile {
         }
     }
     #[cfg(any(target_os = "macos", windows))]
-    fn vault_key(&self, create: bool) -> Result<[u8; 32]> {
-        let entry = keyring::Entry::new(
+    fn vault_entry(&self) -> Result<keyring::Entry> {
+        keyring::Entry::new(
             "Provider Router",
             &digest(self.dir.to_string_lossy().as_bytes()),
         )
-        .context("The platform credential vault could not be opened.")?;
+        .context("The platform credential vault could not be opened.")
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    fn vault_key(&self, create: bool) -> Result<[u8; 32]> {
+        let entry = self.vault_entry()?;
         match entry.get_password() {
             Ok(encoded) => URL_SAFE_NO_PAD
                 .decode(encoded)?
@@ -263,6 +270,44 @@ impl Profile {
             }
             Err(_) => bail!("The platform credential vault could not be unlocked."),
         }
+    }
+    pub(super) fn delete_user_data(&self) -> Result<()> {
+        let _lock = self.write_lock()?;
+        #[cfg(any(target_os = "macos", windows))]
+        match self.vault_entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(err) => return Err(err).context("Could not delete the Router vault key."),
+        }
+        for name in ["files", "updates"] {
+            ignore_missing(fs::remove_dir_all(self.dir.join(name)))
+                .with_context(|| format!("Could not delete Router profile data at {name}."))?;
+        }
+        for name in [
+            "router.json",
+            "vault.key",
+            "updates.toml",
+            "control.json",
+            "discovery.json",
+            "runtime.lock",
+            "installation.lock",
+            "settings.lock",
+        ] {
+            ignore_missing(fs::remove_file(self.dir.join(name)))
+                .with_context(|| format!("Could not delete Router profile data at {name}."))?;
+        }
+        // A custom data directory can also contain files belonging to the user.
+        match fs::remove_dir(&self.dir) {
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+            result => {
+                ignore_missing(result).context("Could not remove the Router profile directory.")
+            }
+        }
+    }
+}
+fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 pub fn private_file(path: &Path) -> Result<File> {

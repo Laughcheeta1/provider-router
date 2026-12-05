@@ -103,17 +103,115 @@ pub async fn install(profile: &Profile, destination: &Path) -> Result<()> {
 }
 
 pub async fn uninstall(profile: &Profile) -> Result<()> {
+    uninstall_profile(profile, &installation_executable()?, false).await
+}
+
+pub async fn uninstall_app(profile_dir: PathBuf, delete_user_data: bool) -> Result<()> {
+    let executable = std::env::current_exe()?;
+    if profile_dir.join("router.json").try_exists()? {
+        let profile = Profile::open(Some(profile_dir))?;
+        uninstall_profile(&profile, &executable, delete_user_data).await?;
+        return remove_application(&executable, &profile.dir);
+    }
+    remove_application(&executable, &profile_dir)
+}
+
+async fn uninstall_profile(
+    profile: &Profile,
+    executable: &Path,
+    delete_user_data: bool,
+) -> Result<()> {
     let _installation_lock = lock_installation(profile)?;
-    let executable = installation_executable()?;
     let (runtime_lock, was_running) = supervisor::pause_for_installation(profile).await?;
-    let unregistered = startup::unregister(profile, &executable);
-    drop(runtime_lock);
-    if let Err(error) = unregistered {
+    if let Err(error) = startup::unregister(profile, executable) {
+        drop(runtime_lock);
         return Err(recovery_error(
             error,
-            restart(profile, &executable, was_running).await,
+            restart(profile, executable, was_running).await,
         ));
     }
+    if delete_user_data {
+        profile.delete_user_data()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn remove_application(executable: &Path, _profile_dir: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = dirs::home_dir().context("Could not find the account home.")?;
+        if executable == home.join(".local/bin/provider-router") {
+            let launcher = home.join("Applications/Provider Router.command");
+            match fs::read(&launcher) {
+                Ok(contents)
+                    if contents
+                        == b"#!/bin/sh\nexec \"$HOME/.local/bin/provider-router\" \"$@\"\n" =>
+                {
+                    fs::remove_file(launcher)
+                        .context("Could not remove the Provider Router launcher.")?;
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).context("Could not inspect the Provider Router launcher.");
+                }
+            }
+        }
+    }
+    fs::remove_file(executable).context("Could not remove the Provider Router executable.")
+}
+
+#[cfg(windows)]
+fn remove_application(executable: &Path, profile_dir: &Path) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::os::windows::process::CommandExt;
+
+    // Windows locks the executable while it is running. Let the package uninstaller
+    // or the file removal run once this process has exited.
+    let windows = std::env::var_os("SystemRoot").context("Could not locate Windows.")?;
+    let powershell = Path::new(&windows).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$router = $env:PROVIDER_ROUTER_UNINSTALL_EXE
+$caller = Get-Process -Id $env:PROVIDER_ROUTER_UNINSTALL_PID -ErrorAction SilentlyContinue
+if ($caller) { $caller | Wait-Process -Timeout 30 }
+$registration = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{01A1FBE7-EC4F-78DF-865A-B7B83339A86F}_is1' -ErrorAction SilentlyContinue
+if ($registration.UninstallString -match '^"([^"]+)"$') {
+    $uninstaller = $Matches[1]
+    if ((Split-Path -Parent $uninstaller) -eq (Split-Path -Parent $router) -and
+        (Split-Path -Leaf $uninstaller) -match '^unins[0-9]+\.exe$' -and
+        (Split-Path -Leaf $router) -eq 'provider-router.exe') {
+        $process = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+        if ($process.ExitCode -ne 0) { throw "Provider Router uninstaller exited with code $($process.ExitCode)." }
+        exit
+    }
+}
+Remove-Item -LiteralPath $router
+"#;
+    let encoded_script = STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    std::process::Command::new(powershell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encoded_script,
+        ])
+        .env("PROVIDER_ROUTER_DATA_DIR", profile_dir)
+        .env("PROVIDER_ROUTER_UNINSTALL_EXE", executable)
+        .env(
+            "PROVIDER_ROUTER_UNINSTALL_PID",
+            std::process::id().to_string(),
+        )
+        .creation_flags(0x08000000)
+        .spawn()
+        .context("Could not launch Provider Router removal.")?;
+    println!("Provider Router will be removed after this command exits.");
     Ok(())
 }
 
