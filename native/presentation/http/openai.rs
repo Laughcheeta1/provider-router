@@ -1,8 +1,8 @@
 //! Translate the supported OpenAI request shapes and produce standard SDK envelopes.
 
 use crate::application::contracts::{
-    Attachment, Completion, Content, Continuation, ContinuationState, Format, Function, Image,
-    Invocation, Message, Part, PdfDetail, Request, Role, Schema, Tool, ToolCall,
+    Attachment, Completion, Content, Continuation, ContinuationState, FinishReason, Format,
+    Function, Image, Invocation, Message, Part, PdfDetail, Request, Role, Schema, Tool, ToolCall,
     is_compaction_item,
 };
 use crate::application::failure::{Failure, Outcome};
@@ -142,6 +142,8 @@ enum HistoryOutput {
         output: HistoryContent,
         #[serde(rename = "id")]
         _id: Option<String>,
+        #[serde(rename = "status")]
+        _status: Option<String>,
     },
 }
 
@@ -178,7 +180,9 @@ enum HistoryPart {
         filename: Option<String>,
         file_data: Option<String>,
         file_id: Option<String>,
-        file_url: Option<String>,
+        // Reject URL sources while accepting unrelated extension metadata.
+        #[serde(default, rename = "file_url")]
+        _file_url: (),
         detail: Option<PdfDetail>,
     },
     InputImage {
@@ -213,8 +217,8 @@ impl HistoryPart {
                 filename: Some(filename),
                 file_data: Some(file_data),
                 file_id: None,
-                file_url: None,
                 detail,
+                ..
             } => Ok(Part::File {
                 file: Attachment::Inline {
                     filename,
@@ -226,23 +230,10 @@ impl HistoryPart {
                 filename: None,
                 file_data: None,
                 file_id: Some(file_id),
-                file_url: None,
                 detail,
+                ..
             } => Ok(Part::File {
                 file: Attachment::Reference { file_id, detail },
-            }),
-            Self::InputFile {
-                filename,
-                file_data: None,
-                file_id: None,
-                file_url: Some(file_url),
-                detail,
-            } => Ok(Part::File {
-                file: Attachment::Remote {
-                    file_url,
-                    filename,
-                    detail,
-                },
             }),
             Self::InputFile { .. } => Err(Failure::invalid()),
         }
@@ -315,6 +306,14 @@ pub(super) fn decode(
     }
     match surface {
         Surface::Chat => {
+            if provider_options.get("n").is_some_and(|count| {
+                !count.is_null()
+                    && !count
+                        .as_u64()
+                        .is_some_and(|count| (1..=128).contains(&count))
+            }) {
+                return Err(Failure::invalid());
+            }
             let input: Chat = serde_json::from_value(value).map_err(|_| Failure::invalid())?;
             let (connection_id, model) = select(&input.model, connections)?;
             let tools = input.tools;
@@ -571,7 +570,11 @@ pub(super) fn response(input: &OpenAi, completion: &Completion) -> Response {
         "provider": completion.provider, "method": completion.method,
         "connection_id": input.request.connection_id, "model": completion.model,
     });
-    if let Some(duration) = completion.usage.duration_ms {
+    if let Some(duration) = completion
+        .usage
+        .as_ref()
+        .and_then(|usage| usage.duration_ms)
+    {
         provenance["model_duration_ms"] = json!(duration);
     }
     if let Some(effort) = &completion.reasoning_effort {
@@ -584,66 +587,68 @@ pub(super) fn response(input: &OpenAi, completion: &Completion) -> Response {
         provenance["continuation"] = json!(continuation);
     }
     let mut cache_usage = serde_json::Map::new();
-    if let Some(tokens) = completion.usage.cached_input_tokens {
+    let usage = completion.usage.as_ref();
+    if let Some(tokens) = usage.and_then(|usage| usage.cached_input_tokens) {
         cache_usage.insert("cached_tokens".into(), json!(tokens));
     }
-    if let Some(tokens) = completion.usage.cache_write_tokens {
+    if let Some(tokens) = usage.and_then(|usage| usage.cache_write_tokens) {
         cache_usage.insert("cache_write_tokens".into(), json!(tokens));
     }
-    let total = completion
-        .usage
-        .input_tokens
-        .saturating_add(completion.usage.output_tokens);
     match input.surface {
         Surface::Chat => {
             let id = format!("chatcmpl-{}", completion.request_id);
-            let usage = json!({"prompt_tokens":completion.usage.input_tokens, "completion_tokens":completion.usage.output_tokens,
-                "total_tokens":total, "prompt_tokens_details":cache_usage});
-            let finish = if completion.tool_calls.is_empty() {
-                "stop"
-            } else {
-                "tool_calls"
-            };
+            let usage = usage.map(|usage| json!({"prompt_tokens":usage.input_tokens, "completion_tokens":usage.output_tokens,
+                "total_tokens":usage.input_tokens.saturating_add(usage.output_tokens), "prompt_tokens_details":cache_usage}));
+            let choices = std::iter::once(&completion.output).chain(&completion.additional_choices);
             if !input.stream {
-                let mut message = json!({"role":"assistant", "content": (!completion.content.is_empty()).then_some(&completion.content)});
-                if !completion.tool_calls.is_empty() {
-                    message["tool_calls"] = json!(completion.tool_calls);
-                }
+                let choices: Vec<_> = choices.map(|choice| {
+                    let mut message = json!({"role":"assistant", "content": (!choice.content.is_empty()).then_some(&choice.content)});
+                    if !choice.tool_calls.is_empty() {
+                        message["tool_calls"] = json!(choice.tool_calls);
+                    }
+                    json!({"index":choice.index, "message":message, "finish_reason":choice.finish_reason(), "logprobs":choice.logprobs})
+                }).collect();
                 return Json(json!({"id":id, "object":"chat.completion", "created":created, "model":input.model,
-                    "choices":[{"index":0, "message":message, "finish_reason":finish,"logprobs":null}], "usage":usage, "provider_router":provenance})).into_response();
+                    "choices":choices, "usage":usage, "provider_router":provenance})).into_response();
             }
-            let chunk = |delta, finish_reason: Option<&str>| {
-                json!({"id":id, "object":"chat.completion.chunk", "created":created,
-                "model":input.model, "choices":[{"index":0, "delta":delta, "finish_reason":finish_reason, "logprobs":null}], "provider_router":provenance})
-            };
             let mut body = String::new();
-            sse(
-                &mut body,
-                None,
-                &chunk(json!({"role":"assistant","content":""}), None),
-            );
-            if !completion.content.is_empty() {
-                sse(
-                    &mut body,
-                    None,
-                    &chunk(json!({"content":completion.content}), None),
-                );
+            for choice in choices {
+                let mut emit = |delta,
+                                finish_reason: Option<FinishReason>,
+                                logprobs: Option<&Value>| {
+                    sse(
+                        &mut body,
+                        None,
+                        &json!({"id":id, "object":"chat.completion.chunk", "created":created,
+                        "model":input.model, "choices":[{"index":choice.index, "delta":delta, "finish_reason":finish_reason, "logprobs":logprobs}], "provider_router":provenance}),
+                    );
+                };
+                emit(json!({"role":"assistant","content":""}), None, None);
+                if !choice.content.is_empty() || choice.logprobs.is_some() {
+                    emit(
+                        json!({"content":choice.content}),
+                        None,
+                        choice.logprobs.as_ref(),
+                    );
+                }
+                if !choice.tool_calls.is_empty() {
+                    let calls: Vec<_> = choice
+                        .tool_calls
+                        .iter()
+                        .enumerate()
+                        .map(|(index, call)| {
+                            let mut value = json!(call);
+                            value["index"] = json!(index);
+                            value
+                        })
+                        .collect();
+                    emit(json!({"tool_calls":calls}), None, None);
+                }
+                emit(json!({}), Some(choice.finish_reason()), None);
             }
-            if !completion.tool_calls.is_empty() {
-                let calls: Vec<_> = completion
-                    .tool_calls
-                    .iter()
-                    .enumerate()
-                    .map(|(index, call)| {
-                        let mut value = json!(call);
-                        value["index"] = json!(index);
-                        value
-                    })
-                    .collect();
-                sse(&mut body, None, &chunk(json!({"tool_calls":calls}), None));
-            }
-            sse(&mut body, None, &chunk(json!({}), Some(finish)));
-            if input.usage {
+            if input.usage
+                && let Some(usage) = usage
+            {
                 sse(
                     &mut body,
                     None,
@@ -654,6 +659,8 @@ pub(super) fn response(input: &OpenAi, completion: &Completion) -> Response {
             stream(body)
         }
         Surface::Responses => {
+            let truncated = completion.output.finish_reason() == FinishReason::Length;
+            let status = if truncated { "incomplete" } else { "completed" };
             let mut output: Vec<Value> = completion
                 .continuation
                 .as_ref()
@@ -661,14 +668,14 @@ pub(super) fn response(input: &OpenAi, completion: &Completion) -> Response {
                 .into_iter()
                 .cloned()
                 .collect();
-            if !completion.content.is_empty() {
-                output.push(json!({"type":"message", "id":format!("msg_{}", Uuid::now_v7()), "role":"assistant", "status":"completed",
-                    "content":[{"type":"output_text","text":completion.content,"annotations":[],"logprobs":[]}]}));
+            if !completion.output.content.is_empty() {
+                output.push(json!({"type":"message", "id":format!("msg_{}", Uuid::now_v7()), "role":"assistant", "status":status,
+                    "content":[{"type":"output_text","text":completion.output.content,"annotations":[],"logprobs":[]}]}));
             }
-            output.extend(completion.tool_calls.iter().map(|call| {
+            output.extend(completion.output.tool_calls.iter().map(|call| {
                 let (id, function) = call.parts();
                 json!({"type":"function_call","id":format!("fc_{}", Uuid::now_v7()),"call_id":id,"name":function.name,
-                    "arguments":function.arguments,"status":"completed"})
+                    "arguments":function.arguments,"status":status})
             }));
             let mut choice = input.request.tool_choice.clone().unwrap_or(json!("auto"));
             match choice["type"].as_str() {
@@ -694,22 +701,26 @@ pub(super) fn response(input: &OpenAi, completion: &Completion) -> Response {
                     value
                 })
                 .collect();
-            let mut object = json!({"id":format!("resp_{}", completion.request_id), "object":"response","created_at":created,"status":"completed",
-                "error":null,"incomplete_details":null,"model":input.model,"output":output,"parallel_tool_calls":input.request.parallel_tool_calls.unwrap_or(true),
+            let usage = usage.map(|usage| {
+                json!({"input_tokens":usage.input_tokens,"output_tokens":usage.output_tokens,
+                "total_tokens":usage.input_tokens.saturating_add(usage.output_tokens)})
+            });
+            let mut object = json!({"id":format!("resp_{}", completion.request_id), "object":"response","created_at":created,"status":status,
+                "error":null,"incomplete_details":truncated.then(|| json!({"reason":"max_output_tokens"})),"model":input.model,"output":output,"parallel_tool_calls":input.request.parallel_tool_calls.unwrap_or(true),
                 "tool_choice":choice,"tools":tools,"metadata":{},"store":false,"provider_router":provenance,
-                "usage":{"input_tokens":completion.usage.input_tokens,"output_tokens":completion.usage.output_tokens,"total_tokens":total}});
+                "usage":usage});
             if !cache_usage.is_empty() {
                 object["usage"]["input_tokens_details"] = json!(cache_usage);
             }
             if !input.stream {
                 return Json(object).into_response();
             }
-            stream(response_events(object, &output))
+            stream(response_events(object, &output, truncated))
         }
     }
 }
 
-fn response_events(object: Value, items: &[Value]) -> String {
+fn response_events(object: Value, items: &[Value], truncated: bool) -> String {
     let mut body = String::new();
     let mut sequence = 0;
     let mut emit = |name: &str, mut payload: Value| {
@@ -721,6 +732,7 @@ fn response_events(object: Value, items: &[Value]) -> String {
     let mut pending = object.clone();
     pending["output"] = json!([]);
     pending["usage"] = Value::Null;
+    pending["incomplete_details"] = Value::Null;
     pending["status"] = json!("in_progress");
     emit("response.created", json!({"response":pending}));
     emit("response.in_progress", json!({"response":pending}));
@@ -773,7 +785,12 @@ fn response_events(object: Value, items: &[Value]) -> String {
             json!({"output_index":index,"item":item}),
         );
     }
-    emit("response.completed", json!({"response":object}));
+    let finished = if truncated {
+        "response.incomplete"
+    } else {
+        "response.completed"
+    };
+    emit(finished, json!({"response":object}));
     body
 }
 
@@ -802,7 +819,7 @@ fn stream(body: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::contracts::Usage;
+    use crate::application::contracts::{OutputChoice, Usage};
     use crate::domain::{Method, Model};
     use axum::body::to_bytes;
 
@@ -829,6 +846,26 @@ mod tests {
         connection
     }
 
+    fn completion(request_id: Uuid, method: Method) -> Completion {
+        Completion {
+            request_id,
+            output: OutputChoice::default(),
+            additional_choices: vec![],
+            usage: Some(Usage {
+                input_tokens: 2,
+                output_tokens: 1,
+                cached_input_tokens: None,
+                cache_write_tokens: None,
+                duration_ms: None,
+            }),
+            provider: method.provider().into(),
+            method,
+            model: "test-model".into(),
+            reasoning_effort: None,
+            continuation: None,
+        }
+    }
+
     #[test]
     fn completion_checks_native_json_tool_arguments() {
         let connection = connection();
@@ -845,25 +882,9 @@ mod tests {
         )
         .unwrap();
         let fixtures = wire_parity_fixtures();
-        let mut completion = Completion {
-            request_id,
-            content: String::new(),
-            tool_calls: vec![],
-            usage: Usage {
-                input_tokens: 5,
-                output_tokens: 2,
-                cached_input_tokens: None,
-                cache_write_tokens: None,
-                duration_ms: None,
-            },
-            provider: "codex".into(),
-            method: "codex_http".into(),
-            model: "test-model".into(),
-            reasoning_effort: None,
-            continuation: None,
-        };
+        let mut completion = completion(request_id, connection.method);
         for fixture in fixtures["toolArguments"].as_array().unwrap() {
-            completion.tool_calls = vec![ToolCall::Function {
+            completion.output.tool_calls = vec![ToolCall::Function {
                 id: "call-1".into(),
                 function: Invocation {
                     name: "lookup".into(),
@@ -897,23 +918,8 @@ mod tests {
         )
         .unwrap();
         for fixture in wire_parity_fixtures()["toolArguments"].as_array().unwrap() {
-            let completion = Completion {
-                request_id,
-                content: fixture["source"].as_str().unwrap().into(),
-                tool_calls: vec![],
-                usage: Usage {
-                    input_tokens: 2,
-                    output_tokens: 1,
-                    cached_input_tokens: None,
-                    cache_write_tokens: None,
-                    duration_ms: None,
-                },
-                provider: "codex".into(),
-                method: "codex_http".into(),
-                model: "test-model".into(),
-                reasoning_effort: None,
-                continuation: None,
-            };
+            let mut completion = completion(request_id, connection.method);
+            completion.output.content = fixture["source"].as_str().unwrap().into();
             let result = request.request.evaluate(&completion, &connection);
             assert_eq!(result.is_ok(), fixture["accepted"], "{}", fixture["label"]);
             if let Err(failure) = result {
@@ -957,33 +963,18 @@ mod tests {
                     None => None,
                     code => panic!("Unexpected fixture code {code:?}"),
                 };
-                let completion = Completion {
-                    request_id,
-                    content: if tool { String::new() } else { source.into() },
-                    tool_calls: if tool {
-                        vec![ToolCall::Function {
-                            id: "call-1".into(),
-                            function: Invocation {
-                                name: "lookup".into(),
-                                arguments: source.into(),
-                            },
-                        }]
-                    } else {
-                        vec![]
-                    },
-                    usage: Usage {
-                        input_tokens: 2,
-                        output_tokens: 1,
-                        cached_input_tokens: None,
-                        cache_write_tokens: None,
-                        duration_ms: None,
-                    },
-                    provider: "codex".into(),
-                    method: "codex_http".into(),
-                    model: model.id.clone(),
-                    reasoning_effort: None,
-                    continuation: None,
-                };
+                let mut completion = completion(request_id, connection.method);
+                if tool {
+                    completion.output.tool_calls.push(ToolCall::Function {
+                        id: "call-1".into(),
+                        function: Invocation {
+                            name: "lookup".into(),
+                            arguments: source.into(),
+                        },
+                    });
+                } else {
+                    completion.output.content = source.into();
+                }
                 let outcome = request
                     .request
                     .validate(model)
@@ -1075,6 +1066,28 @@ mod tests {
         assert!(decode(Surface::Responses, invalid, &[connection], Uuid::now_v7()).is_err());
     }
 
+    #[test]
+    fn responses_reject_file_urls_even_with_an_inline_attachment() {
+        let connection = connection();
+        let mut payload = json!({"model":"test-model", "input":[
+            {"role":"user","content":[{"type":"input_file","filename":"note.txt","file_data":"SGVsbG8h"}]}
+        ]});
+        assert!(
+            decode(
+                Surface::Responses,
+                payload.clone(),
+                std::slice::from_ref(&connection),
+                Uuid::now_v7(),
+            )
+            .is_ok()
+        );
+        payload["input"][0]["content"][0]["file_url"] = json!("https://storage.example/note.txt");
+        let error = decode(Surface::Responses, payload, &[connection], Uuid::now_v7())
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "INVALID_REQUEST");
+    }
+
     #[tokio::test]
     async fn responses_maps_function_history_and_streams_standard_events() -> anyhow::Result<()> {
         let connection = connection();
@@ -1085,7 +1098,7 @@ mod tests {
                 "model":"test-model", "stream":true,
                 "input":[
                     {"type":"function_call","call_id":"old-call","name":"balance","arguments":"{}"},
-                    {"type":"function_call_output","call_id":"old-call","output":"25"}
+                    {"type":"function_call_output","call_id":"old-call","output":"25","status":"completed"}
                 ],
                 "tools":[{"type":"function","name":"balance","parameters":{"type":"object"}}],
                 "tool_choice":{"type":"function","name":"balance"}
@@ -1099,29 +1112,21 @@ mod tests {
             request.request.messages[1].tool_call_id.as_deref(),
             Some("old-call")
         );
-        let completion = Completion {
-            request_id,
-            content: String::new(),
-            tool_calls: vec![ToolCall::Function {
-                id: "new-call".into(),
-                function: Invocation {
-                    name: "balance".into(),
-                    arguments: "{}".into(),
-                },
-            }],
-            usage: Usage {
-                input_tokens: 10,
-                output_tokens: 2,
-                cached_input_tokens: Some(0),
-                cache_write_tokens: Some(4),
-                duration_ms: Some(125.25),
+        let mut completion = completion(request_id, connection.method);
+        completion.output.tool_calls.push(ToolCall::Function {
+            id: "new-call".into(),
+            function: Invocation {
+                name: "balance".into(),
+                arguments: "{}".into(),
             },
-            provider: "codex".into(),
-            method: "codex_http".into(),
-            model: "test-model".into(),
-            reasoning_effort: None,
-            continuation: None,
-        };
+        });
+        completion.usage = Some(Usage {
+            input_tokens: 10,
+            output_tokens: 2,
+            cached_input_tokens: Some(0),
+            cache_write_tokens: Some(4),
+            duration_ms: Some(125.25),
+        });
         request.request.evaluate(&completion, &connection).unwrap();
         let response = response(&request, &completion);
         assert_eq!(
@@ -1166,29 +1171,129 @@ mod tests {
             request_id,
         )
         .unwrap();
-        let completion = Completion {
-            request_id,
-            content: "Hello".into(),
-            tool_calls: vec![],
-            usage: Usage {
-                input_tokens: 2,
-                output_tokens: 1,
-                cached_input_tokens: None,
-                cache_write_tokens: None,
-                duration_ms: None,
-            },
-            provider: "codex".into(),
-            method: "codex_http".into(),
-            model: "test-model".into(),
-            reasoning_effort: None,
-            continuation: None,
-        };
+        let mut completion = completion(request_id, Method::Codex);
+        completion.output.content = "Hello".into();
         let response = response(&request, &completion);
         let body = to_bytes(response.into_body(), 64_000).await?;
         let body = std::str::from_utf8(&body)?;
         assert!(body.contains("\"delta\":{\"content\":\"Hello\"}"));
         assert!(body.contains("\"choices\":[],") && body.contains("\"total_tokens\":3"));
         assert!(body.ends_with("data: [DONE]\n\n"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chat_returns_each_choice_with_its_logprobs_and_finish_reason() -> anyhow::Result<()> {
+        let mut connection = connection();
+        connection.method = Method::Openrouter;
+        let request_id = Uuid::now_v7();
+        let logprobs =
+            json!({"content":[{"token":"Partial","logprob":-0.1,"bytes":null,"top_logprobs":[]}]});
+        let mut completion = completion(request_id, connection.method);
+        completion.output.content = "First".into();
+        let mut input = decode(
+            Surface::Chat,
+            json!({
+                "model":"test-model", "n":2, "logprobs":true,
+                "messages":[{"role":"user","content":"Hello"}]
+            }),
+            std::slice::from_ref(&connection),
+            request_id,
+        )
+        .unwrap();
+        assert_eq!(
+            input
+                .request
+                .evaluate(&completion, &connection)
+                .unwrap_err()
+                .code,
+            "INVALID_COMPLETION"
+        );
+        completion.additional_choices.push(OutputChoice {
+            content: "Partial".into(),
+            index: 1,
+            finish_reason: Some(FinishReason::Length),
+            logprobs: Some(logprobs.clone()),
+            ..OutputChoice::default()
+        });
+        input.request.evaluate(&completion, &connection).unwrap();
+        let native = serde_json::to_value(&completion)?;
+        assert_eq!(native["content"], "First");
+        assert!(native.get("additional_choices").is_none());
+        assert!(native.get("finish_reason").is_none());
+        let body = to_bytes(response(&input, &completion).into_body(), 64_000).await?;
+        let result: Value = serde_json::from_slice(&body)?;
+        assert_eq!(result["choices"][0]["message"]["content"], "First");
+        assert_eq!(result["choices"][1]["index"], 1);
+        assert_eq!(result["choices"][1]["message"]["content"], "Partial");
+        assert_eq!(result["choices"][1]["finish_reason"], "length");
+        assert_eq!(result["choices"][1]["logprobs"], logprobs);
+
+        input.stream = true;
+        let body = to_bytes(response(&input, &completion).into_body(), 64_000).await?;
+        let body = std::str::from_utf8(&body)?;
+        let chunks: Vec<Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert!(chunks.iter().any(|chunk| chunk["choices"][0]["index"] == 0
+            && chunk["choices"][0]["delta"]["content"] == "First"));
+        assert!(chunks.iter().any(|chunk| chunk["choices"][0]["index"] == 1
+            && chunk["choices"][0]["delta"]["content"] == "Partial"
+            && chunk["choices"][0]["logprobs"] == logprobs));
+        assert_eq!(
+            chunks.last().unwrap()["choices"][0]["finish_reason"],
+            "length"
+        );
+        assert!(body.ends_with("data: [DONE]\n\n"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_return_truncated_json_as_incomplete() -> anyhow::Result<()> {
+        let connection = connection();
+        let request_id = Uuid::now_v7();
+        let mut input = decode(Surface::Responses, json!({
+            "model":"test-model", "input":"Hello", "max_output_tokens":16,
+            "text":{"format":{"type":"json_schema","name":"answer","strict":true,"schema":{"type":"object"}}}
+        }), std::slice::from_ref(&connection), request_id).unwrap();
+        let mut completion = completion(request_id, connection.method);
+        completion.output.content = r#"{"answer":"par"#.into();
+        completion.output.finish_reason = Some(FinishReason::Length);
+        completion.usage = None;
+        input.request.evaluate(&completion, &connection).unwrap();
+        let body = to_bytes(response(&input, &completion).into_body(), 64_000).await?;
+        let result: Value = serde_json::from_slice(&body)?;
+        assert_eq!(result["status"], "incomplete");
+        assert_eq!(result["incomplete_details"]["reason"], "max_output_tokens");
+        assert_eq!(
+            result["output"][0]["content"][0]["text"],
+            completion.output.content
+        );
+        assert!(result["usage"].is_null());
+
+        input.stream = true;
+        let body = to_bytes(response(&input, &completion).into_body(), 64_000).await?;
+        let data = std::str::from_utf8(&body)?
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .next_back()
+            .unwrap();
+        let event: Value = serde_json::from_str(data)?;
+        assert_eq!(event["type"], "response.incomplete");
+        assert_eq!(event["response"]["output"][0]["status"], "incomplete");
+
+        input.request.public_api = false;
+        assert_eq!(
+            input
+                .request
+                .evaluate(&completion, &connection)
+                .unwrap_err()
+                .code,
+            "INCOMPLETE_COMPLETION"
+        );
         Ok(())
     }
 }

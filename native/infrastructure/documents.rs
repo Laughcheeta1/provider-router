@@ -166,7 +166,7 @@ pub(super) fn unsupported_file_type() -> Failure {
     )
 }
 
-pub(super) fn supported_extension(filename: &str) -> Option<String> {
+fn supported_extension(filename: &str) -> Option<String> {
     let extension = extension(filename);
     const EXTENSIONS: &str =
         "pdf docx xlsx doc dot pot ppa pps ppt pwz wiz rtf pptx odt csv tsv iif
@@ -179,7 +179,7 @@ pub(super) fn supported_extension(filename: &str) -> Option<String> {
         .then_some(extension)
 }
 
-pub(super) fn mime_extension(mime: &str) -> Option<&'static str> {
+fn mime_extension(mime: &str) -> Option<&'static str> {
     let mime = mime.split(';').next()?.trim().to_ascii_lowercase();
     Some(match mime.as_str() {
         "application/pdf" => "pdf",

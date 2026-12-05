@@ -17,7 +17,7 @@ use crate::infrastructure::{
     startup, supervisor,
 };
 
-use super::installation::{VERSION, installation_executable, version_key};
+use super::installation::{InstallationProfiles, VERSION, installation_executable, version_key};
 
 #[cfg(windows)]
 const EXECUTABLE: &str = "provider-router.exe";
@@ -102,38 +102,83 @@ pub async fn install(profile: &Profile, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn uninstall(profile: &Profile) -> Result<()> {
-    uninstall_profile(profile, &installation_executable()?, false).await
+pub async fn uninstall() -> Result<()> {
+    let executable = installation_executable()?.canonicalize()?;
+    let mut installations = InstallationProfiles::open()?;
+    uninstall_profiles(&mut installations, &executable, None).await
 }
 
 pub async fn uninstall_app(profile_dir: PathBuf, delete_user_data: bool) -> Result<()> {
     let executable = std::env::current_exe()?;
-    if profile_dir.join("router.json").try_exists()? {
-        let profile = Profile::open(Some(profile_dir))?;
-        uninstall_profile(&profile, &executable, delete_user_data).await?;
-        return remove_application(&executable, &profile.dir);
-    }
+    let mut installations = InstallationProfiles::open()?;
+    let delete_profile = if delete_user_data && profile_dir.join("router.json").try_exists()? {
+        Some(profile_dir.canonicalize()?)
+    } else {
+        None
+    };
+    uninstall_profiles(
+        &mut installations,
+        &executable.canonicalize()?,
+        delete_profile.as_deref(),
+    )
+    .await?;
     remove_application(&executable, &profile_dir)
 }
 
-async fn uninstall_profile(
-    profile: &Profile,
+async fn uninstall_profiles(
+    installations: &mut InstallationProfiles,
     executable: &Path,
-    delete_user_data: bool,
+    delete_profile: Option<&Path>,
 ) -> Result<()> {
-    let _installation_lock = lock_installation(profile)?;
-    let (runtime_lock, was_running) = supervisor::pause_for_installation(profile).await?;
-    if let Err(error) = startup::unregister(profile, executable) {
-        drop(runtime_lock);
-        return Err(recovery_error(
-            error,
-            restart(profile, executable, was_running).await,
-        ));
+    if let Some(directory) = delete_profile {
+        ensure!(
+            installations
+                .entry(directory)
+                .startup
+                .as_deref()
+                .is_none_or(|path| path == executable.as_os_str()),
+            "This profile is registered to another Provider Router executable."
+        );
     }
-    if delete_user_data {
+    let mut locks = Vec::new();
+    let mut selected = None;
+    for entry in &mut installations.entries {
+        let directory = Path::new(&entry.directory);
+        let remove_startup = entry.startup.as_deref() == Some(executable.as_os_str());
+        let stop_runtime = entry.runtime.as_deref() == Some(executable.as_os_str());
+        let delete = delete_profile == Some(directory);
+        if !(remove_startup || stop_runtime || delete) {
+            continue;
+        }
+        if directory.join("router.json").try_exists()? {
+            let profile = Profile::open(Some(directory.to_path_buf()))?;
+            locks.push(lock_installation(&profile)?);
+            if stop_runtime {
+                locks.push(supervisor::pause_for_installation(&profile).await?.0);
+            } else if delete {
+                locks.push(supervisor::daemon_lock(&profile)?.context(
+                    "Stop the Router running from another executable before deleting this profile.",
+                )?);
+            }
+            if delete {
+                selected = Some(profile);
+            }
+        }
+        if remove_startup {
+            startup::unregister(directory, executable)?;
+            entry.startup = None;
+        }
+        if stop_runtime {
+            entry.runtime = None;
+        }
+    }
+    if let Some(profile) = selected {
         profile.delete_user_data()?;
+        installations
+            .entries
+            .retain(|entry| entry.directory != profile.dir.as_os_str());
     }
-    Ok(())
+    installations.save()
 }
 
 #[cfg(not(windows))]

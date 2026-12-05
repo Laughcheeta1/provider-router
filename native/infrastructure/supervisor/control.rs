@@ -20,7 +20,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tokio::{sync::RwLock, time};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 pub(super) const CONTROL_FILE: &str = "control.json";
 #[derive(Clone, Default, Debug, Deserialize, Serialize)]
 pub struct Status {
@@ -35,7 +35,7 @@ pub struct Status {
     #[serde(default)]
     pub supervisor_version: Option<String>,
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, PartialEq, Serialize)]
 pub(super) struct Descriptor {
     pub(super) port: u16,
     pub(super) token: String,
@@ -56,20 +56,33 @@ impl Drop for View {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
-pub struct SessionLease(reqwest::Response);
-impl SessionLease {
-    pub fn belongs_to(&self, generation: uuid::Uuid) -> bool {
-        self.0
-            .headers()
-            .get("x-router-generation")
-            .is_some_and(|value| value.as_bytes() == generation.to_string().as_bytes())
-    }
+pub struct SessionLease {
+    _keeper: AbortOnDropHandle<()>,
 }
 pub async fn attach(profile: &Profile) -> Result<SessionLease> {
-    control_request(profile, "view", false)
+    let mut descriptor = read_descriptor(profile)?.context("The local router is not running.")?;
+    let mut _response = request(&descriptor, "view", false)
         .await?
-        .map(SessionLease)
-        .context("The local router is not running.")
+        .context("The local router is not running.")?;
+    let profile = profile.clone();
+    let keeper = tokio::spawn(async move {
+        let mut refresh = time::interval(Duration::from_secs(1));
+        refresh.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            refresh.tick().await;
+            // Hold the old response until the successor has accepted a lease.
+            if let Ok(Some(next)) = read_descriptor(&profile)
+                && next != descriptor
+                && let Ok(Some(response)) = request(&next, "view", false).await
+            {
+                descriptor = next;
+                _response = response;
+            }
+        }
+    });
+    Ok(SessionLease {
+        _keeper: AbortOnDropHandle::new(keeper),
+    })
 }
 pub async fn status(profile: &Profile) -> Result<Status> {
     match control_request(profile, "status", false).await? {
@@ -154,13 +167,26 @@ pub(super) async fn control_request(
     path: &str,
     post: bool,
 ) -> Result<Option<reqwest::Response>> {
+    match read_descriptor(profile)? {
+        Some(descriptor) => request(&descriptor, path, post).await,
+        None => Ok(None),
+    }
+}
+fn read_descriptor(profile: &Profile) -> Result<Option<Descriptor>> {
     let file = match File::open(profile.dir.join(CONTROL_FILE)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let descriptor: Descriptor =
-        serde_json::from_reader(file).context("The local router control descriptor is invalid.")?;
+    serde_json::from_reader(file)
+        .map(Some)
+        .context("The local router control descriptor is invalid.")
+}
+async fn request(
+    descriptor: &Descriptor,
+    path: &str,
+    post: bool,
+) -> Result<Option<reqwest::Response>> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -174,7 +200,7 @@ pub(super) async fn control_request(
     };
     let request = client
         .request(method, url)
-        .header(header::AUTHORIZATION, descriptor.token);
+        .header(header::AUTHORIZATION, descriptor.token.as_str());
     match time::timeout(Duration::from_secs(2), request.send()).await {
         Ok(Ok(response)) if response.status().is_success() => Ok(Some(response)),
         Ok(Ok(response)) if response.status() == StatusCode::FORBIDDEN => Ok(None),
@@ -196,4 +222,70 @@ fn closed_socket(error: &reqwest::Error) -> bool {
                     | io::ErrorKind::BrokenPipe
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infrastructure::profile::{random_token, write_private};
+    use axum::{Router, routing::get};
+
+    async fn control_endpoint() -> Result<(
+        Descriptor,
+        Arc<AtomicUsize>,
+        AbortOnDropHandle<io::Result<()>>,
+    )> {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let descriptor = Descriptor {
+            port: listener.local_addr()?.port(),
+            token: random_token(),
+        };
+        let views = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/view",
+                get(async |State(views): State<Arc<AtomicUsize>>| {
+                    views.fetch_add(1, Ordering::SeqCst);
+                    let view = View(views);
+                    let body = async_stream::stream! {
+                        let _lease = view;
+                        yield Ok::<_, io::Error>(axum::body::Bytes::from_static(b"ready\n"));
+                        std::future::pending::<()>().await;
+                    };
+                    Body::from_stream(body)
+                }),
+            )
+            .with_state(views.clone());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await });
+        Ok((descriptor, views, AbortOnDropHandle::new(task)))
+    }
+
+    async fn wait_for_views(views: &AtomicUsize, count: usize) -> Result<()> {
+        time::timeout(Duration::from_secs(5), async {
+            while views.load(Ordering::SeqCst) != count {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("The control endpoint did not reach the expected number of sessions.")
+    }
+
+    #[tokio::test]
+    async fn an_open_terminal_session_follows_the_replacement_control_endpoint() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let profile = Profile::open(Some(temp.path().join("profile")))?;
+        let path = profile.dir.join(CONTROL_FILE);
+        let (first, first_views, _first_task) = control_endpoint().await?;
+        write_private(&path, &serde_json::to_vec(&first)?)?;
+        let session = attach(&profile).await?;
+        assert_eq!(first_views.load(Ordering::SeqCst), 1);
+
+        let (replacement, replacement_views, _replacement_task) = control_endpoint().await?;
+        write_private(&path, &serde_json::to_vec(&replacement)?)?;
+        wait_for_views(&replacement_views, 1).await?;
+        wait_for_views(&first_views, 0).await?;
+
+        drop(session);
+        wait_for_views(&replacement_views, 0).await
+    }
 }

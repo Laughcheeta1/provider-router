@@ -16,7 +16,7 @@ This public identity probe returns installation identity, protocol compatibility
 
 ## GET /v1/connectivity
 
-A lightweight connection check uses the same client-key policy as inference. It returns Router identity, authentication policy, counts of exposed providers and models, and `ready` indicating whether at least one model is exposed. Router reports native compaction and prompt cache breakpoint support. `file_references` and `signed_file_uploads` are true when the request uses a registered client key. Upstream account validity is checked during inference.
+A lightweight connection check uses the same client-key policy as inference. It returns Router identity, authentication policy, counts of exposed providers and models, and `ready` indicating whether at least one model is exposed. Router reports native compaction and prompt cache breakpoint support. `file_references` is true when the request uses a registered client key. The `signed_file_uploads` compatibility flag is always false. Upstream account validity is checked during inference.
 
 ```json
 {"name":"provider-router","protocol_version":1,"instance_id":"019a1111-1111-7111-8111-111111111111","version":"0.1.0","authentication_required":false,"ready":true,"providers":1,"models":2,"file_references":false,"signed_file_uploads":false,"compaction":true,"prompt_cache_breakpoints":true}
@@ -32,7 +32,7 @@ Model discovery uses the OpenAI list shape. Every ID qualifies a model with its 
 {"object":"list","data":[{"id":"019a1111-1111-7111-8111-111111111111/gpt-6-luna","object":"model","created":0,"owned_by":"openai"}]}
 ```
 
-The `provider_router` extension on each model contains `connection_id`, `connection_name`, `provider`, `method`, upstream `model`, model `name`, allowed `reasoning_efforts`, `default_reasoning_effort`, `context_window`, `tools`, `structured_output`, and `input_modalities`. Only exposed models and allowed efforts are advertised. On the public endpoints, the provider applies its default when the request omits effort.
+The `provider_router` extension on each model contains `connection_id`, `connection_name`, `provider`, `method`, upstream `model`, model `name`, allowed `reasoning_efforts`, `default_reasoning_effort`, `context_window`, `tools`, `structured_output`, and `input_modalities`. Requests can select only an exposed model and an allowed effort. When a request omits effort, Router uses the configured default or the first allowed effort. If the model has no reasoning effort settings, the provider uses its own default.
 
 An unqualified upstream model ID is accepted only when exactly one exposed connection offers it. Ambiguous IDs are rejected before inference.
 
@@ -53,13 +53,13 @@ Supported request fields are `model`, `messages`, `tools`, `tool_choice`, `paral
 }
 ```
 
-Responses use standard `chat.completion` objects, assistant messages, function calls, finish reasons and token usage. The optional `provider_router` extension records the actual connection, upstream model, provider, implementation method and reasoning effort. Standard SDKs can ignore this extension.
+Responses use standard `chat.completion` objects, assistant messages, function calls, finish reasons and token usage. When supported by the selected provider, `n`, `logprobs`, and `top_logprobs` request multiple choices and token log probabilities. Router preserves every choice and its finish reason. If the number of choices differs from `n`, Router returns `INVALID_COMPLETION`. A completion cut short by a token limit includes its partial output and `finish_reason: "length"`. The optional `provider_router` extension records the actual connection, upstream model, provider, implementation method and reasoning effort. Standard SDKs can ignore this extension.
 
 With `stream: true`, the service returns `chat.completion.chunk` SSE frames, a final finish reason, an optional usage-only chunk, and `data: [DONE]`. Version 1 buffers provider inference and then emits valid completion chunks; it does not promise token-by-token latency.
 
 ## POST /v1/responses
 
-Supported request fields are `model`, `instructions`, `input`, `tools`, `tool_choice`, `parallel_tool_calls`, `text.format`, `reasoning.effort`, `stream` and `store: false`, along with generation controls such as `max_output_tokens`, `temperature`, and `top_p`. Input accepts a string, role-bearing messages, `function_call` items and their matching `function_call_output` items. File parts accept inline `file_data`, stored `file_id`, or an externally hosted `file_url`. Image parts accept `image_url` or a stored `file_id`. Function output accepts text and typed parts. Tools use Responses' flat function shape. `text.format.type = "json_schema"` requests structured output.
+Supported request fields are `model`, `instructions`, `input`, `tools`, `tool_choice`, `parallel_tool_calls`, `text.format`, `reasoning.effort`, `stream` and `store: false`, along with generation controls such as `max_output_tokens`, `temperature`, and `top_p`. Input accepts a string, role-bearing messages, `function_call` items and their matching `function_call_output` items. File parts accept inline `file_data` or a stored `file_id`. Image parts accept `image_url` or a stored `file_id`. Function output accepts text and typed parts. Tools use Responses' flat function shape. `text.format.type = "json_schema"` requests structured output.
 
 ```json
 {
@@ -75,15 +75,13 @@ Supported request fields are `model`, `instructions`, `input`, `tools`, `tool_ch
 }
 ```
 
-Completed responses use `object: "response"`, `status: "completed"`, standard message/function output items and Responses usage fields. SSE emits standard response, output-item, content-part, text/function-argument and completion events. Send authoritative history on every request. Response retrieval, stored conversation IDs, background Responses, audio inputs on Responses and unsupported request fields produce a standard OpenAI error object. The continuation extension below supports provider-native encrypted reasoning state.
+Completed responses use `object: "response"`, `status: "completed"`, standard message/function output items and Responses usage fields. When a token limit ends generation early, Responses returns `status: "incomplete"`, `incomplete_details.reason: "max_output_tokens"`, and any partial output. SSE emits standard response, output-item, content-part, text and function argument events, with a final `response.completed` or `response.incomplete` event. Send authoritative history on every request. Response retrieval, stored conversation IDs, background Responses, audio inputs on Responses and unsupported request fields produce a standard OpenAI error object. The continuation extension below supports provider-native encrypted reasoning state.
 
 ## POST /v1/files
 
 Upload a file using multipart form data and a registered Router client key. Send a `file` part and a supported `purpose` value of `assistants`, `batch`, `fine-tune`, `vision`, `user_data`, or `evals`. Use `user_data` for files intended for model input. The upload limit is 512 MB per file. Batch uploads use JSONL and have a 200 MB limit. Fine-tuning uploads also use JSONL. Router rejects plain ZIP files.
 
-The Router signed import extension accepts `file_url`, `filename`, and the 64-character hexadecimal SHA-256 digest `sha256` instead of the binary part. Public HTTP and HTTPS URLs can use any storage host. The downloader prevents access to private network destinations, rejects redirects, and verifies the digest before storing the bytes. Invalid URLs return `FILE_URL_INVALID`, checksum mismatches return `FILE_CHECKSUM_MISMATCH`, and download failures return `FILE_IMPORT_FAILED`.
-
-Both forms return a `file` object with an opaque ID and its metadata. Batch uploads expire after 30 days by default. Other uploads persist until deletion unless you supply `expires_after[anchor]=created_at` and `expires_after[seconds]` between 3,600 and 2,592,000. References survive Router restarts. The uploading client key grants access to the stored file.
+An upload returns a `file` object with an opaque ID and its metadata. Batch uploads expire after 30 days by default. Other uploads persist until deletion unless you supply `expires_after[anchor]=created_at` and `expires_after[seconds]` between 3,600 and 2,592,000. References survive Router restarts. The uploading client key grants access to the stored file. Revoking a client key deletes its stored uploads.
 
 ## GET /v1/files
 
@@ -115,7 +113,7 @@ Send a Chat Completions request body with the intended model and attachments to 
 
 ## Attachment formats and limits
 
-Send inline data as a filename and base64, either bare or in a data URL. Chat Completions accepts PDF files. Responses and the Router attachment-check extension accept PDF, Word, OpenDocument Text, PowerPoint, Excel, CSV, TSV, IIF, and supported text and source code formats. Responses additionally accepts a public `file_url`. Plain ZIP attachments are rejected.
+Send inline data as a filename and base64, either bare or in a data URL. Chat Completions accepts PDF files. Responses and the Router attachment-check extension accept PDF, Word, OpenDocument Text, PowerPoint, Excel, CSV, TSV, IIF, and supported text and source code formats. Plain ZIP attachments are rejected.
 
 The Router extracts documents locally at the position of each file part. PDFs contribute available text and a rendered image per page. Select a vision-capable model for PDFs. Responses PDF `detail` can be `auto`, `low`, or `high`. Non-PDF documents contribute text. Spreadsheet processing includes up to the first 1,000 rows per sheet and renders stored cell values and supported formula text.
 
@@ -130,7 +128,7 @@ Every inference input file must be under 50 MB (50,000,000 bytes) and the combin
 | `FILE_UNREADABLE` | 422 | The document could not be extracted. |
 | `context_length_exceeded` | 400 | The upstream model reported a context overflow. |
 
-Direct image inputs support up to 1,500 images and a 512 MB request payload, with model-specific vision limits. Responses accepts `Content-Encoding: zstd`. Compressed and decompressed bodies can each be up to 128 MiB, and the decompressed body can be up to 100 times larger than the compressed body.
+Direct image inputs support up to 1,500 images and a 512 MB request payload, with model-specific vision limits. For stored images, Router counts the encoded image size for each file reference against the space remaining after the request body. Router checks the total from file metadata before loading the images. Responses accepts `Content-Encoding: zstd`. Compressed and decompressed bodies can each be up to 128 MiB, and the decompressed body can be up to 100 times larger than the compressed body.
 
 ## GET /v1/providers
 
@@ -142,9 +140,9 @@ OpenRouter reasoning choices come from the published model catalog. Codex choice
 
 Disconnecting or aborting an inference HTTP request cancels its local provider operation. A client may also supply a UUIDv7 `X-Request-ID` correlation value and call `POST /v1/inference/<request-id>/cancel` with the same client key. Other arbitrary `X-Request-ID` values are accepted as ordinary client metadata while internal inference identities remain UUIDv7. With keys enabled, cancellation cannot target another client's work. Without keys, local applications share a cancellation identity; do not rely on per-application isolation in that mode. There is no provider or funding fallback.
 
-Errors use `{"error":{"message":"Safe explanation","type":"invalid_request_error","param":null,"code":"STABLE_CODE"}}`. Authentication, rate-limit, unsupported capability, invalid output, cancellation and provider failures have stable codes. Upstream raw errors and request contents are never reflected. Strict JSON Schema outputs and strict tool arguments are validated before success is returned. The schema draft is selected from `$schema` (Draft 4, 6, 7, 2019-09 or 2020-12; 2020-12 when omitted), and an unsupported declaration returns `INVALID_SCHEMA`.
+Errors use `{"error":{"message":"Safe explanation","type":"invalid_request_error","param":null,"code":"STABLE_CODE"}}`. Authentication, rate-limit, unsupported capability, invalid output, cancellation and provider failures have stable codes. Upstream raw errors and request contents are never reflected. Completed outputs are validated against strict JSON and tool-argument schemas. Replies marked incomplete can contain partial JSON or function arguments. The schema draft is selected from `$schema` (Draft 4, 6, 7, 2019-09 or 2020-12; 2020-12 when omitted), and an unsupported declaration returns `INVALID_SCHEMA`.
 
-The Router maps upstream Codex and OpenRouter inference responses as follows. For embedded OpenRouter errors, it checks the top-level error first and checks the first choice only if the top-level error is absent or null.
+The Router maps upstream Codex and OpenRouter inference responses as follows. For embedded OpenRouter errors, it checks the top-level error first, followed by the first choice with an error.
 
 | Upstream result | Router HTTP status | `error.code` |
 | --- | --- | --- |
@@ -158,7 +156,8 @@ The Router maps upstream Codex and OpenRouter inference responses as follows. Fo
 | Any other embedded OpenRouter error | 502 | `INCOMPLETE_COMPLETION` |
 | Codex stream failure with `server_error` | 502 | `PROVIDER_UNAVAILABLE` |
 | Codex stream failure with `rate_limit_exceeded` | 429 | `PROVIDER_RATE_LIMIT` |
-| Any other Codex stream failure or incomplete response | 502 | `INCOMPLETE_COMPLETION` |
+| A token-limit stop on Chat Completions or Responses | 200 with partial output | |
+| A token-limit stop on `/v1/inference`, any other Codex stream failure, or an incomplete stream without a valid terminal response | 502 | `INCOMPLETE_COMPLETION` |
 
 For example, if the provider rejects the requested output schema, the Router returns this response with HTTP 400.
 
@@ -170,7 +169,7 @@ Explicit client cancellation returns HTTP 499 with `error.code` set to `CANCELLE
 
 The versioned extension `POST /v1/inference` accepts an explicit UUIDv7 request and connection ID and returns the normalized completion contract. SDK clients can use the OpenAI endpoints above with the supported request fields. Chat Completions and Responses forward generation controls to the selected provider. The provider decides whether a given model supports a control.
 
-The native response can include `continuation` with its `connection_id`, selected `model` and provider-owned `state`. Add that complete object to the corresponding assistant message on the next request, followed by any matching tool results. Codex state contains the ordered Responses items. OpenRouter state contains its assistant message and resolved upstream route. An optional UUIDv7 `session_id` groups related requests for the provider's cache routing. Usage includes `cached_input_tokens` and `cache_write_tokens` when the provider reports them. Native inference includes the measured upstream request time in `usage.duration_ms`. OpenAI-compatible responses expose the same measurement in `provider_router.model_duration_ms`.
+The native response can include `continuation` with its `connection_id`, selected `model` and provider-owned `state`. Add that complete object to the corresponding assistant message on the next request, followed by any matching tool results. Codex state contains the ordered Responses items. Router authenticates OpenRouter state, including the assistant message and resolved upstream route. Replay it unchanged. An optional UUIDv7 `session_id` groups related requests for the provider's cache routing. Usage includes `cached_input_tokens` and `cache_write_tokens` when the provider reports them. Native inference includes the measured upstream request time in `usage.duration_ms`. OpenAI-compatible responses expose the same measurement in `provider_router.model_duration_ms`.
 
 Non-streaming `POST /v1/responses` also returns the continuation under `provider_router.continuation`. An application using this extension can send the complete normalized history as `provider_router_messages` alongside its stateless Responses input.
 

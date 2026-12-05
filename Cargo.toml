@@ -22,7 +22,7 @@ anyhow = "1"
 async-stream = "0.3"
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
-calamine = "0.36"
+calamine = "0.39"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
@@ -36,7 +36,7 @@ http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 jsonschema = { version = "0.30", default-features = false }
-lopdf = { version = "0.38", default-features = false }
+lopdf = { version = "0.42", default-features = false }
 office_oxide = { version = "0.1.17", default-features = false }
 quick-xml = "0.40"
 ratatui = "0.29"
@@ -51,7 +51,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.9"
-url = "2"
+url = "2.5.9"
 uuid = { version = "1", features = ["serde", "v7"] }
 zip = { version = "7", default-features = false, features = ["deflate"] }
 zstd = { version = "0.13", default-features = false }

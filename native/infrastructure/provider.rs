@@ -2,7 +2,13 @@
 mod codex_auth;
 mod discovery;
 use crate::{
-    application::management::{self, SettingsRepository},
+    application::{
+        contracts::{
+            Completion as InferenceCompletion, Continuation, FinishReason, Invocation,
+            OutputChoice, Request, ToolCall, Usage,
+        },
+        management::{self, SettingsRepository},
+    },
     domain::{Connection, Method, Model, hidden_codex_model},
 };
 use anyhow::{Result, bail, ensure};
@@ -83,12 +89,13 @@ pub async fn infer(
     client: &Client,
     connection: &Connection,
     key: Option<&str>,
-    request: &Value,
-) -> Result<Value> {
-    let (output, model_duration) = match connection.method {
+    request: &Request,
+) -> Result<InferenceCompletion> {
+    let serialized = serde_json::to_value(request)?;
+    let (mut completion, model_duration) = match connection.method {
         Method::Openrouter => {
             let key = openrouter_key(key)?;
-            let payload = openrouter_payload(request)?;
+            let payload = openrouter_payload(&serialized)?;
             let started = Instant::now();
             let response = send(
                 client
@@ -125,39 +132,43 @@ pub async fn infer(
             (output, model_duration)
         }
         Method::Codex => {
-            let payload = codex_payload(request)?;
+            let payload = codex_payload(&serialized)?;
             let started = Instant::now();
             let response = codex_request(client, connection, "/responses", Some(&payload)).await?;
             let completed = completed_response(response).await?;
             let model_duration = started.elapsed();
             (
-                codex_output(completed, request["compaction"] == true)?,
+                codex_output(completed, request.compaction == Some(true))?,
                 model_duration,
             )
         }
     };
-    let mut result = json!({
-        "request_id": request["request_id"],
-        "content": output.content,
-        "tool_calls": output.calls,
-        "usage": {"input_tokens": output.input_tokens, "output_tokens": output.output_tokens,
-                  "cached_input_tokens": output.cache_read, "cache_write_tokens": output.cache_write,
-                  "duration_ms": model_duration.as_secs_f64() * 1000.0},
-        "provider": match connection.method {
-            Method::Codex => "codex",
-            Method::Openrouter => "openrouter",
-        },
-        "method": connection.method,
-        "model": request["model"],
-    });
-    if let Some(state) = output.state {
-        result["continuation"] =
-            json!({"connection_id": connection.id, "model": request["model"], "state": state});
+    let continuation = completion
+        .state
+        .map(|state| {
+            serde_json::from_value(state)
+                .map(|state| Continuation {
+                    connection_id: connection.id,
+                    model: request.model.clone(),
+                    state,
+                })
+                .map_err(|_| invalid_response())
+        })
+        .transpose()?;
+    if let Some(usage) = &mut completion.usage {
+        usage.duration_ms = Some(model_duration.as_secs_f64() * 1000.0);
     }
-    if let Some(effort) = request.get("reasoning_effort") {
-        result["reasoning_effort"] = effort.clone();
-    }
-    Ok(result)
+    Ok(InferenceCompletion {
+        request_id: request.request_id,
+        output: completion.output,
+        additional_choices: completion.additional_choices,
+        usage: completion.usage,
+        provider: connection.method.provider().into(),
+        method: connection.method,
+        model: request.model.clone(),
+        reasoning_effort: request.reasoning_effort.clone(),
+        continuation,
+    })
 }
 fn openrouter_key(key: Option<&str>) -> Result<&str> {
     key.filter(|key| !key.is_empty()).ok_or_else(|| {
@@ -211,6 +222,9 @@ fn openrouter_payload(request: &Value) -> Result<Value> {
                 invalid_continuation()
             );
             message = native.clone();
+            if let Some(fields) = message.as_object_mut() {
+                fields.remove(super::inference::CONTINUATION_SIGNATURE);
+            }
         }
         messages.push(message);
     }
@@ -300,18 +314,15 @@ fn invalid_continuation() -> anyhow::Error {
     )
 }
 struct Completion {
-    content: String,
-    calls: Vec<Value>,
-    input_tokens: u64,
-    output_tokens: u64,
+    output: OutputChoice,
+    additional_choices: Vec<OutputChoice>,
+    usage: Option<Usage>,
     state: Option<Value>,
-    cache_read: Option<u64>,
-    cache_write: Option<u64>,
 }
 #[derive(Deserialize)]
 struct OpenRouterCompletion {
     choices: Vec<OpenRouterChoice>,
-    usage: OpenRouterUsage,
+    usage: Option<OpenRouterUsage>,
     provider: Option<String>,
     model: Option<String>,
     openrouter_metadata: Option<Value>,
@@ -363,6 +374,10 @@ fn endpoint_tag<'a>(catalog: &'a Value, provider: &str) -> Option<&'a str> {
 struct OpenRouterChoice {
     finish_reason: Option<String>,
     message: OpenRouterMessage,
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    logprobs: Option<Value>,
 }
 #[derive(Deserialize)]
 struct OpenRouterMessage {
@@ -379,10 +394,47 @@ struct OpenRouterUsage {
 }
 fn openrouter_output(response: &OpenRouterCompletion) -> Result<Completion> {
     let choice = response.choices.first().ok_or_else(invalid_response)?;
-    ensure!(
-        matches!(choice.finish_reason.as_deref(), Some("stop" | "tool_calls")),
-        incomplete()
-    );
+    let mut indices = std::collections::HashSet::new();
+    let mut choices = response
+        .choices
+        .iter()
+        .enumerate()
+        .map(|(position, choice)| {
+            let index = choice.index.unwrap_or(position);
+            ensure!(
+                index < response.choices.len() && indices.insert(index),
+                invalid_response()
+            );
+            let finish_reason = match choice.finish_reason.as_deref() {
+                Some("stop") => FinishReason::Stop,
+                Some("tool_calls") => FinishReason::ToolCalls,
+                Some("length") => FinishReason::Length,
+                _ => bail!(incomplete()),
+            };
+            let tool_calls = choice
+                .message
+                .tool_calls
+                .iter()
+                .flatten()
+                .map(ToolCall::deserialize)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| {
+                    failure(
+                        502,
+                        "INVALID_COMPLETION",
+                        "The provider returned an invalid inference response.",
+                    )
+                })?;
+            Ok(OutputChoice {
+                content: choice.message.content.clone().unwrap_or_default(),
+                tool_calls,
+                index,
+                finish_reason: Some(finish_reason),
+                logprobs: choice.logprobs.clone(),
+            })
+        });
+    let output = choices.next().ok_or_else(invalid_response)??;
+    let additional_choices = choices.collect::<Result<Vec<_>>>()?;
     let mut native = json!({"role": "assistant", "content": choice.message.content});
     if let Some(calls) = &choice.message.tool_calls {
         native["tool_calls"] = json!(calls);
@@ -393,17 +445,31 @@ fn openrouter_output(response: &OpenRouterCompletion) -> Result<Completion> {
         native["reasoning"] = value.clone();
     }
     let state = response.model.as_ref().filter(|_| {
-        !native["reasoning_details"].is_null() || !native["reasoning"].is_null()
+        output.finish_reason() != FinishReason::Length
+            && (!native["reasoning_details"].is_null() || !native["reasoning"].is_null())
     }).map(|model| json!({"format": "openrouter_chat", "message": native, "resolved_model": model}));
-    let usage_details = response.usage.prompt_tokens_details.as_ref();
+    let usage = response.usage.as_ref().map(|usage| {
+        let details = usage.prompt_tokens_details.as_ref();
+        Usage {
+            input_tokens: usage.prompt_tokens,
+            output_tokens: usage.completion_tokens,
+            cached_input_tokens: details.and_then(|details| details["cached_tokens"].as_u64()),
+            cache_write_tokens: details.and_then(|details| details["cache_write_tokens"].as_u64()),
+            duration_ms: None,
+        }
+    });
+    ensure!(
+        usage.is_some()
+            || std::iter::once(&output)
+                .chain(&additional_choices)
+                .all(|choice| choice.finish_reason() == FinishReason::Length),
+        invalid_response()
+    );
     Ok(Completion {
-        content: choice.message.content.clone().unwrap_or_default(),
-        calls: choice.message.tool_calls.clone().unwrap_or_default(),
-        input_tokens: response.usage.prompt_tokens,
-        output_tokens: response.usage.completion_tokens,
+        output,
+        additional_choices,
         state,
-        cache_read: usage_details.and_then(|details| details["cached_tokens"].as_u64()),
-        cache_write: usage_details.and_then(|details| details["cache_write_tokens"].as_u64()),
+        usage,
     })
 }
 fn codex_content(parts: &[Value], text_kind: &str) -> Vec<Value> {
@@ -663,8 +729,13 @@ async fn check_status(response: Response) -> Result<Response> {
 }
 /// OpenRouter reports failures after its headers inside an HTTP 200 body, possibly without completion fields.
 fn openrouter_body_error(completion: &Value) -> Option<&Value> {
-    [&completion["error"], &completion["choices"][0]["error"]]
-        .into_iter()
+    if !completion["error"].is_null() {
+        return Some(&completion["error"]);
+    }
+    completion["choices"]
+        .as_array()?
+        .iter()
+        .map(|choice| &choice["error"])
         .find(|error| !error.is_null())
 }
 /// An in-body provider error carries the HTTP status the provider would have returned.
@@ -787,8 +858,13 @@ impl CodexSse {
                     let event: Value =
                         serde_json::from_slice(&self.data).map_err(|_| invalid_response())?;
                     match event["type"].as_str() {
-                        Some("response.completed") if event["response"].is_object() => {
+                        Some(kind @ ("response.completed" | "response.incomplete"))
+                            if event["response"].is_object() =>
+                        {
                             let mut response = event["response"].clone();
+                            if kind == "response.incomplete" && response["status"] != "incomplete" {
+                                bail!(incomplete());
+                            }
                             let terminal =
                                 response["output"].as_array().map_or(&[][..], Vec::as_slice);
                             if let Some(items) = self.reconcile_output(terminal) {
@@ -870,7 +946,12 @@ fn invalid_compaction() -> anyhow::Error {
     )
 }
 fn codex_output(response: Value, compact: bool) -> Result<Completion> {
-    ensure!(response["status"] == "completed", incomplete());
+    let truncated = response["status"] == "incomplete"
+        && response["incomplete_details"]["reason"] == "max_output_tokens";
+    ensure!(
+        response["status"] == "completed" || (truncated && !compact),
+        incomplete()
+    );
     let mut calls = Vec::new();
     let mut content = String::new();
     let mut checkpoint = None;
@@ -888,9 +969,13 @@ fn codex_output(response: Value, compact: bool) -> Result<Completion> {
                 let id = item["call_id"].as_str().ok_or_else(invalid_response)?;
                 let name = item["name"].as_str().ok_or_else(invalid_response)?;
                 let arguments = item["arguments"].as_str().ok_or_else(invalid_response)?;
-                calls.push(json!({
-                    "id": id, "type": "function", "function": {"name": name, "arguments": arguments},
-                }));
+                calls.push(ToolCall::Function {
+                    id: id.into(),
+                    function: Invocation {
+                        name: name.into(),
+                        arguments: arguments.into(),
+                    },
+                });
             }
             Some("message") => {
                 for part in item["content"].as_array().ok_or_else(invalid_response)? {
@@ -918,23 +1003,42 @@ fn codex_output(response: Value, compact: bool) -> Result<Completion> {
             )),
         }
     }
-    let items = if compact {
-        json!([checkpoint.ok_or_else(invalid_compaction)?])
+    let state = if truncated {
+        None
     } else {
-        response["output"].clone()
+        let items = if compact {
+            json!([checkpoint.ok_or_else(invalid_compaction)?])
+        } else {
+            response["output"].clone()
+        };
+        Some(json!({"format": "codex_responses", "items": items}))
+    };
+    let usage = &response["usage"];
+    let usage = if truncated && usage.is_null() {
+        None
+    } else {
+        Some(Usage {
+            input_tokens: usage["input_tokens"]
+                .as_u64()
+                .ok_or_else(invalid_response)?,
+            output_tokens: usage["output_tokens"]
+                .as_u64()
+                .ok_or_else(invalid_response)?,
+            cached_input_tokens: usage["input_tokens_details"]["cached_tokens"].as_u64(),
+            cache_write_tokens: usage["input_tokens_details"]["cache_write_tokens"].as_u64(),
+            duration_ms: None,
+        })
     };
     Ok(Completion {
-        content,
-        calls,
-        input_tokens: response["usage"]["input_tokens"]
-            .as_u64()
-            .ok_or_else(invalid_response)?,
-        output_tokens: response["usage"]["output_tokens"]
-            .as_u64()
-            .ok_or_else(invalid_response)?,
-        state: Some(json!({"format": "codex_responses", "items": items})),
-        cache_read: response["usage"]["input_tokens_details"]["cached_tokens"].as_u64(),
-        cache_write: response["usage"]["input_tokens_details"]["cache_write_tokens"].as_u64(),
+        output: OutputChoice {
+            content,
+            tool_calls: calls,
+            finish_reason: truncated.then_some(FinishReason::Length),
+            ..OutputChoice::default()
+        },
+        additional_choices: vec![],
+        usage,
+        state,
     })
 }
 #[derive(Deserialize)]
@@ -1142,12 +1246,7 @@ mod tests {
                         return Err(upstream_body_failure(error));
                     }
                     let decoded = serde_json::from_value(value).map_err(|_| invalid_response())?;
-                    let output = openrouter_output(&decoded)?;
-                    serde_json::from_value::<Vec<crate::application::contracts::ToolCall>>(json!(
-                        output.calls
-                    ))
-                    .map_err(|_| failure(502, "INVALID_COMPLETION", "Invalid tool calls."))?;
-                    Ok(output)
+                    openrouter_output(&decoded)
                 }
                 _ => unreachable!(),
             })();
@@ -1155,7 +1254,7 @@ mod tests {
             match result {
                 Ok(output) => {
                     assert!(fixture["code"].is_null(), "{label}");
-                    assert_eq!(output.content, fixture["content"], "{label}");
+                    assert_eq!(output.output.content, fixture["content"], "{label}");
                 }
                 Err(error) => {
                     let code = error.downcast_ref::<ProviderError>().unwrap().code;
@@ -1191,13 +1290,31 @@ mod tests {
             .find_map(|chunk| decoder.feed(chunk).unwrap())
             .expect("complete stream");
         let completion = codex_output(output, false).unwrap();
-        assert_eq!(completion.content, "valid 🌿");
-        assert_eq!(completion.output_tokens, 3);
+        assert_eq!(completion.output.content, "valid 🌿");
+        assert_eq!(completion.usage.unwrap().output_tokens, 3);
         assert!(
             CodexSse::default()
                 .feed(b"data: {\"type\":\"response.incomplete\"}\n\n")
                 .is_err()
         );
+    }
+    #[test]
+    fn codex_token_limit_preserves_partial_text_and_unreported_usage() {
+        let event = json!({"type":"response.incomplete","response": {
+            "status":"incomplete",
+            "incomplete_details":{"reason":"max_output_tokens"},
+            "output":[{"type":"message", "status":"incomplete", "content":[{"type":"output_text","text":"Partial"}]}],
+            "usage":null
+        }});
+        let response = CodexSse::default()
+            .feed(format!("data: {event}\n\n").as_bytes())
+            .unwrap()
+            .unwrap();
+        let completion = codex_output(response, false).unwrap();
+        assert_eq!(completion.output.content, "Partial");
+        assert!(completion.output.finish_reason() == FinishReason::Length);
+        assert!(completion.usage.is_none());
+        assert!(completion.state.is_none());
     }
     #[test]
     fn codex_stream_retains_reasoning_in_completed_output_item_events() {
@@ -1253,8 +1370,8 @@ mod tests {
                 })
                 .unwrap();
             let completion = codex_output(response, false).unwrap();
-            assert_eq!(completion.content, "Final answer.");
-            assert!(completion.calls.is_empty());
+            assert_eq!(completion.output.content, "Final answer.");
+            assert!(completion.output.tool_calls.is_empty());
         }
     }
     #[test]
@@ -1411,8 +1528,8 @@ mod tests {
             "usage": {"input_tokens": 5, "output_tokens": 1}
         });
         let result = codex_output(response.clone(), true).unwrap();
-        assert!(result.content.is_empty());
-        assert!(result.calls.is_empty());
+        assert!(result.output.content.is_empty());
+        assert!(result.output.tool_calls.is_empty());
         let mut continuation = request;
         continuation["compaction"] = json!(false);
         continuation["messages"] = json!([
@@ -1450,7 +1567,7 @@ mod tests {
         assert_eq!(payload["input"][2], call);
         assert_eq!(payload["input"][3]["call_id"], "call_test");
         assert_eq!(payload["include"], json!(["reasoning.encrypted_content"]));
-        assert_eq!(completion.cache_read, Some(1024));
+        assert_eq!(completion.usage.unwrap().cached_input_tokens, Some(1024));
     }
     #[test]
     fn openrouter_preserves_tools_reasoning_and_usage() {
@@ -1470,21 +1587,24 @@ mod tests {
         assert!(payload.get("max_tokens").is_none());
         let tool_call = json!({"type":"function","id":"call_test","function":{"name":"lookup","arguments":"{}"}});
         let reasoning = json!([{"type":"reasoning.encrypted", "id":"rs_test", "data":"opaque"}]);
-        let mut completion = json!({
+        let completion = json!({
             "model":"test/resolved",
             "openrouter_metadata":{"endpoints":{"available":[{"selected":true,"provider":"OpenAI"}]}},
             "choices":[{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[tool_call],"reasoning_details":reasoning}}],
             "usage":{"prompt_tokens":14,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":7,"cache_write_tokens":4}},
         });
-        let upstream: OpenRouterCompletion = serde_json::from_value(completion.clone()).unwrap();
+        let upstream: OpenRouterCompletion = serde_json::from_value(completion).unwrap();
         let endpoints = json!({"data":{"endpoints":[{"provider_name":"OpenAI","tag":"openai"}]}});
         let tag = endpoint_tag(&endpoints, upstream.selected_provider().unwrap()).unwrap();
         let mut accepted = openrouter_output(&upstream).unwrap();
-        accepted.state.as_mut().unwrap()["upstream"] = json!(tag);
-        assert_eq!(accepted.calls.as_slice(), std::slice::from_ref(&tool_call));
-        assert_eq!((accepted.input_tokens, accepted.output_tokens), (14, 3));
+        let state = accepted.state.as_mut().unwrap();
+        state["upstream"] = json!(tag);
+        state["message"][super::super::inference::CONTINUATION_SIGNATURE] = json!("test signature");
+        assert_eq!(json!(accepted.output.tool_calls), json!([tool_call]));
+        let usage = accepted.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (14, 3));
         assert_eq!(
-            (accepted.cache_read, accepted.cache_write),
+            (usage.cached_input_tokens, usage.cache_write_tokens),
             (Some(7), Some(4))
         );
         let continuation = openrouter_payload(&json!({"model":"test/model", "session_id":"test-session", "messages":[
@@ -1492,11 +1612,42 @@ mod tests {
             {"role":"tool","tool_call_id":"call_test","content":"result"},
         ]})).unwrap();
         assert_eq!(continuation["messages"][0]["reasoning_details"], reasoning);
+        assert!(
+            continuation["messages"][0]
+                .get(super::super::inference::CONTINUATION_SIGNATURE)
+                .is_none()
+        );
         assert_eq!(continuation["provider"]["only"], json!(["openai"]));
         assert_eq!(continuation["model"], "test/resolved");
         assert_eq!(continuation["session_id"], "test-session");
-        completion["choices"][0]["finish_reason"] = "length".into();
-        assert!(openrouter_output(&serde_json::from_value(completion).unwrap()).is_err());
+    }
+    #[test]
+    fn openrouter_keeps_secondary_choices_and_partial_answers() {
+        let logprobs =
+            json!({"content":[{"token":"Partial","logprob":-0.1,"bytes":null,"top_logprobs":[]}]});
+        let upstream = serde_json::from_value(json!({
+            "choices":[
+                {"index":0,"finish_reason":"stop","message":{"content":"First"}},
+                {"index":1,"finish_reason":"length","message":{"content":"Partial"},"logprobs":logprobs}
+            ],
+            "usage":{"prompt_tokens":2,"completion_tokens":4},
+        })).unwrap();
+        let completion = openrouter_output(&upstream).unwrap();
+        assert_eq!(completion.output.content, "First");
+        let [partial] = completion.additional_choices.as_slice() else {
+            panic!("missing choice")
+        };
+        assert_eq!((partial.index, partial.content.as_str()), (1, "Partial"));
+        assert!(partial.finish_reason() == FinishReason::Length);
+        assert_eq!(partial.logprobs.as_ref(), Some(&logprobs));
+
+        let upstream = serde_json::from_value(json!({
+            "choices":[{"finish_reason":"length","message":{"content":"Partial"}}], "usage":null,
+        }))
+        .unwrap();
+        let completion = openrouter_output(&upstream).unwrap();
+        assert_eq!(completion.output.content, "Partial");
+        assert!(completion.usage.is_none());
     }
     #[test]
     fn openrouter_tool_calls_reject_unknown_fields_at_the_completion_boundary() {
@@ -1508,12 +1659,10 @@ mod tests {
             "usage": {"prompt_tokens": 5, "completion_tokens": 2}
         }))
         .unwrap();
-        let output = openrouter_output(&upstream).unwrap();
-        assert!(
-            serde_json::from_value::<Vec<crate::application::contracts::ToolCall>>(json!(
-                output.calls
-            ))
-            .is_err()
+        let error = openrouter_output(&upstream).err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<ProviderError>().unwrap().code,
+            "INVALID_COMPLETION"
         );
     }
     #[tokio::test]

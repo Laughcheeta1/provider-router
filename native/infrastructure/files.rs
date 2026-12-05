@@ -5,15 +5,15 @@ use crate::application::{
     failure::{Failure, Outcome},
     files::{
         FileList, FileListQuery, FileObject, FileOrder, MAX_EXPIRY_SECONDS, MAX_REQUEST_FILE_BYTES,
-        MAX_UPLOAD_FILE_BYTES, MIN_EXPIRY_SECONDS, Purpose, file_key_required, file_not_found,
-        file_too_large, file_uuid, input_file_too_large,
+        MAX_UPLOAD_FILE_BYTES, MIN_EXPIRY_SECONDS, Purpose, body_too_large, file_key_required,
+        file_not_found, file_too_large, file_uuid, input_file_too_large,
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -35,6 +35,60 @@ struct StoredFile {
 }
 
 impl FileStore {
+    pub(super) fn remove_uploads(profile: &Path, owner: Option<Uuid>) -> io::Result<usize> {
+        let directory = profile.join("files");
+        let entries = match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => fs::read_dir(directory)?,
+            Ok(_) => return Ok(0),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        let mut removed = 0;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            if path
+                .extension()
+                .is_none_or(|extension| extension != "upload")
+                || !Uuid::parse_str(stem)
+                    .is_ok_and(|id| id.get_version_num() == 7 && id.to_string() == stem)
+                || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let file_bytes = file.metadata()?.len();
+            let mut reader = BufReader::new(file);
+            let Ok(record) = read_metadata(&mut reader) else {
+                continue;
+            };
+            if record.owner.get_version_num() != 7
+                || !(1..=MAX_UPLOAD_FILE_BYTES).contains(&record.bytes)
+                || reader
+                    .stream_position()?
+                    .saturating_add(record.bytes as u64)
+                    != file_bytes
+                || owner.is_some_and(|owner| owner != record.owner)
+            {
+                continue;
+            }
+            drop(reader);
+            match fs::remove_file(path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(removed)
+    }
+
     pub(super) fn new(profile: &Path, shutdown: CancellationToken) -> Self {
         let store = Self(profile.join("files"));
         let cleanup = store.clone();
@@ -186,7 +240,31 @@ impl FileStore {
         owner: Option<Uuid>,
         mut messages: Vec<Message>,
         pdf_only: bool,
+        mut image_budget: usize,
     ) -> Outcome<Vec<Message>> {
+        // Charge each occurrence before reading any image body.
+        let mut images = Vec::new();
+        for part in messages.iter().flat_map(|message| message.content.parts()) {
+            let Part::StoredImage { file_id, .. } = part else {
+                continue;
+            };
+            let owner = owner.ok_or_else(file_key_required)?;
+            let (record, _) = self.open_owned(owner, file_uuid(file_id)?)?;
+            let prefix = match super::documents::extension(&record.filename).as_str() {
+                "jpg" | "jpeg" => "data:image/jpeg;base64,",
+                "png" => "data:image/png;base64,",
+                "gif" => "data:image/gif;base64,",
+                "webp" => "data:image/webp;base64,",
+                _ => return Err(super::documents::unsupported_file_type()),
+            };
+            let url_bytes = prefix.len() + record.bytes.div_ceil(3) * 4;
+            image_budget = image_budget
+                .checked_sub(url_bytes)
+                .ok_or_else(body_too_large)?;
+            images.push((record.bytes, prefix, url_bytes));
+        }
+
+        let mut images = images.into_iter();
         let mut bytes_total = 0;
         for message in &mut messages {
             let Content::Parts(parts) = &mut message.content else {
@@ -196,17 +274,18 @@ impl FileStore {
                 if let Part::StoredImage { file_id, detail } = part {
                     let owner = owner.ok_or_else(file_key_required)?;
                     let (record, reader) = self.open_owned(owner, file_uuid(file_id)?)?;
-                    let mime = match super::documents::extension(&record.filename).as_str() {
-                        "jpg" | "jpeg" => "image/jpeg",
-                        "png" => "image/png",
-                        "gif" => "image/gif",
-                        "webp" => "image/webp",
-                        _ => return Err(super::documents::unsupported_file_type()),
-                    };
+                    let (bytes, prefix, url_bytes) =
+                        images.next().expect("each stored image was checked");
+                    if bytes != record.bytes {
+                        return Err(storage_unavailable());
+                    }
                     let bytes = read_content(&record, reader)?;
+                    let mut url = String::with_capacity(url_bytes);
+                    url.push_str(prefix);
+                    STANDARD.encode_string(bytes, &mut url);
                     *part = Part::ImageUrl {
                         image_url: Image {
-                            url: format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+                            url,
                             detail: detail.take(),
                         },
                     };
@@ -333,7 +412,7 @@ fn require_pdf(filename: &str) -> Outcome<()> {
     }
 }
 
-pub(super) fn validate_upload(
+fn validate_upload(
     filename: &str,
     purpose: Purpose,
     expires_after_seconds: Option<u64>,
@@ -428,7 +507,7 @@ mod tests {
             vec![message]
         };
         for client in [None, Some(foreign)] {
-            let error = reopened.resolve(client, request(), false).err().unwrap();
+            let error = reopened.resolve(client, request(), false, 0).err().unwrap();
             assert_eq!(error.status, if client.is_some() { 404 } else { 401 });
         }
         let model = Model {
@@ -443,7 +522,7 @@ mod tests {
         };
         let prepare = || {
             let history = (0..6).flat_map(|_| request()).collect();
-            let hydrated = reopened.resolve(Some(owner), history, false).unwrap();
+            let hydrated = reopened.resolve(Some(owner), history, false, 0).unwrap();
             super::super::documents::prepare(hydrated, &model).unwrap()
         };
         let first_result = serde_json::to_value(prepare())?;
@@ -457,12 +536,56 @@ mod tests {
         reopened.sweep(created.expires_at.unwrap());
         assert_eq!(
             reopened
-                .resolve(Some(owner), request(), false)
+                .resolve(Some(owner), request(), false, 0)
                 .err()
                 .unwrap()
                 .status,
             404
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stored_image_budget_is_checked_before_reading_payloads() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let files = FileStore(directory.path().join("files"));
+        let owner = Uuid::now_v7();
+        let image = files
+            .upload(owner, "image.png".into(), vec![1, 2], Purpose::Vision, None)
+            .unwrap();
+        let mut message = Message::text(Role::User, String::new());
+        message.content = Content::Parts(vec![
+            Part::StoredImage {
+                file_id: image.id.clone(),
+                detail: Some("low".into()),
+            },
+            Part::StoredImage {
+                file_id: image.id.clone(),
+                detail: None,
+            },
+        ]);
+        let url = "data:image/png;base64,AQI=";
+        let budget = 2 * url.len();
+        let accepted = files
+            .resolve(Some(owner), vec![message.clone()], false, budget)
+            .unwrap();
+        let wire = serde_json::to_value(&accepted[0])?;
+        assert_eq!(
+            wire["content"][0]["image_url"],
+            serde_json::json!({"url":url, "detail":"low"})
+        );
+        assert_eq!(wire["content"][1]["image_url"]["url"], url);
+
+        // An attempt to load the first image body would fail because it is truncated.
+        let stored = fs::OpenOptions::new()
+            .write(true)
+            .open(files.path(file_uuid(&image.id).unwrap()))?;
+        stored.set_len(stored.metadata()?.len() - 1)?;
+        let rejected = files
+            .resolve(Some(owner), vec![message], false, budget - 1)
+            .err()
+            .unwrap();
+        assert_eq!((rejected.status, rejected.code), (413, "request_too_large"));
         Ok(())
     }
 }

@@ -32,7 +32,7 @@ struct TerminalApp {
     screen: Screen,
     profile: Profile,
     catalog: provider::Catalog,
-    // The open HTTP response is the service's lease for this terminal session.
+    // Keep the session attached while any terminal screen is open.
     lease: Option<runtime::SessionLease>,
     launch_error: Option<String>,
 }
@@ -620,15 +620,7 @@ impl TerminalApp {
         let state = self.profile.read()?;
         let (endpoint, error) = match runtime::status(&self.profile).await {
             Ok(status) => {
-                if status.endpoint.is_none() && status.error.is_none() {
-                    self.lease = None;
-                }
-                if let Some(generation) = status.generation
-                    && status.endpoint.is_some()
-                    && self
-                        .lease
-                        .as_ref()
-                        .is_none_or(|lease| !lease.belongs_to(generation))
+                if self.lease.is_none() && status.generation.is_some() && status.endpoint.is_some()
                 {
                     self.lease = runtime::attach(&self.profile).await.ok();
                 }

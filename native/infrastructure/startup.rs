@@ -2,7 +2,7 @@
 #[cfg(unix)]
 use super::profile::write_private;
 use super::{
-    installation::installation_executable,
+    installation::{InstallationProfiles, installation_executable},
     profile::{Profile, digest},
 };
 use crate::{application::management, domain::StartupMode};
@@ -14,29 +14,57 @@ use std::process::Command;
 #[cfg(unix)]
 use std::{fs, io};
 pub fn set_mode(profile: &Profile, mode: StartupMode) -> Result<()> {
+    let mut installations = InstallationProfiles::open()?;
+    let executable = installation_executable()?;
     management::set_startup(profile, mode, |enable| {
-        configure(profile, &installation_executable()?, enable)
+        configure_tracked(&mut installations, profile, &executable, enable)
     })
 }
 pub fn register_if_enabled(profile: &Profile) -> Result<()> {
     register_if_enabled_at(profile, &installation_executable()?)
 }
 pub fn register_if_enabled_at(profile: &Profile, executable: &Path) -> Result<()> {
+    let mut installations = InstallationProfiles::open()?;
     management::register_startup_if_enabled(profile, |enable| {
-        configure(profile, executable, enable)
+        configure_tracked(&mut installations, profile, executable, enable)
     })
 }
 
-pub fn unregister(profile: &Profile, executable: &Path) -> Result<()> {
-    let _lock = profile.write_lock()?;
-    configure(profile, executable, false)
+fn configure_tracked(
+    installations: &mut InstallationProfiles,
+    profile: &Profile,
+    executable: &Path,
+    enable: bool,
+) -> Result<()> {
+    let next = enable
+        .then(|| {
+            executable
+                .canonicalize()
+                .map(std::path::PathBuf::into_os_string)
+        })
+        .transpose()?;
+    let previous = std::mem::replace(&mut installations.entry(&profile.dir).startup, next);
+    installations.save()?;
+    if let Err(error) = configure(&profile.dir, executable, enable) {
+        installations.entry(&profile.dir).startup = previous;
+        if let Err(recovery) = installations.save() {
+            return Err(error.context(format!(
+                "Could not restore the installation profile record: {recovery:#}"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
-fn configure(profile: &Profile, executable: &Path, enable: bool) -> Result<()> {
-    let id = digest(profile.dir.to_string_lossy().as_bytes());
+pub fn unregister(directory: &Path, executable: &Path) -> Result<()> {
+    configure(directory, executable, false)
+}
+
+fn configure(directory: &Path, executable: &Path, enable: bool) -> Result<()> {
+    let id = digest(directory.to_string_lossy().as_bytes());
     let name = format!("provider-router-{}", &id[..20]);
-    let path = profile
-        .dir
+    let path = directory
         .to_str()
         .context("Startup requires a Unicode settings directory path.")?;
     let exe = executable

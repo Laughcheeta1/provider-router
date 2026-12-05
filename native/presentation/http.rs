@@ -3,8 +3,11 @@ mod files;
 mod openai;
 use crate::{
     application::{
+        contracts::Part,
         failure::{Failure, Outcome},
-        files::{FileListQuery, file_key_required, file_uuid},
+        files::{
+            FileListQuery, MAX_IMAGE_REQUEST_BYTES, body_too_large, file_key_required, file_uuid,
+        },
         inference::{self, InferenceBackend, InferenceService, exposed},
     },
     domain::{Network, State},
@@ -201,7 +204,7 @@ impl<B: InferenceBackend> Api<B> {
                         .sum();
                     info["ready"] = json!(models > 0);
                     info["file_references"] = json!(self.0.can_reference_files(principal));
-                    info["signed_file_uploads"] = info["file_references"].clone();
+                    info["signed_file_uploads"] = json!(false);
                     info["compaction"] = json!(true);
                     info["prompt_cache_breakpoints"] = json!(true);
                     info["providers"] = json!(connections);
@@ -276,37 +279,31 @@ impl<B: InferenceBackend> Api<B> {
             let image_count = inference
                 .messages
                 .iter()
-                .map(|message| {
-                    let crate::application::contracts::Content::Parts(parts) = &message.content
-                    else {
-                        return 0;
-                    };
-                    parts
-                        .iter()
-                        .filter(|part| {
-                            matches!(
-                                part,
-                                crate::application::contracts::Part::ImageUrl { .. }
-                                    | crate::application::contracts::Part::StoredImage { .. }
-                            )
-                        })
-                        .count()
-                })
-                .sum::<usize>();
+                .flat_map(|message| message.content.parts())
+                .filter(|part| matches!(part, Part::ImageUrl { .. } | Part::StoredImage { .. }))
+                .count();
             if image_count > 1500 {
                 return Err(Failure::bad(
                     "too_many_images",
                     "Send at most 1,500 image inputs.",
                 ));
             }
-            if image_count > 0 && body_len > 512_000_000 {
+            if image_count > 0 && body_len > MAX_IMAGE_REQUEST_BYTES {
                 return Err(body_too_large());
             }
         }
         *request_id = Some(inference.request_id);
+        let image_budget = MAX_IMAGE_REQUEST_BYTES.saturating_sub(body_len);
         let completion = self
             .0
-            .infer(state, principal, inference, check_attachments, pdf_only)
+            .infer(
+                state,
+                principal,
+                inference,
+                check_attachments,
+                pdf_only,
+                image_budget,
+            )
             .await?;
         Ok(match openai {
             Some(openai) => openai::response(&openai, &completion),
@@ -431,14 +428,6 @@ async fn inference_body(
     .map_err(|_| Failure::settings())?
 }
 
-fn body_too_large() -> Failure {
-    Failure::new(
-        413,
-        "request_too_large",
-        "The request exceeds the supported payload size.",
-    )
-}
-
 fn failure_response(failure: Failure) -> Response {
     let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let kind = match failure.status {
@@ -480,6 +469,7 @@ mod tests {
             _: &Model,
             _: Option<Uuid>,
             _: bool,
+            _: usize,
         ) -> Outcome<Vec<Message>> {
             Ok(messages)
         }
@@ -500,23 +490,27 @@ mod tests {
             _: &Model,
             _: Option<Uuid>,
             _: bool,
+            _: usize,
         ) -> Outcome<Vec<Message>> {
             Ok(messages)
         }
         async fn complete(&self, _: &Connection, request: &Inference) -> Outcome<Completion> {
             Ok(Completion {
                 request_id: request.request_id,
-                content: r#"{"answer":42}"#.into(),
-                tool_calls: vec![],
-                usage: crate::application::contracts::Usage {
+                output: crate::application::contracts::OutputChoice {
+                    content: r#"{"answer":42}"#.into(),
+                    ..crate::application::contracts::OutputChoice::default()
+                },
+                additional_choices: vec![],
+                usage: Some(crate::application::contracts::Usage {
                     input_tokens: 2,
                     output_tokens: 1,
                     cached_input_tokens: None,
                     cache_write_tokens: None,
                     duration_ms: None,
-                },
+                }),
                 provider: "codex".into(),
-                method: "codex_http".into(),
+                method: crate::domain::Method::Codex,
                 model: request.model.clone(),
                 reasoning_effort: request.reasoning_effort.clone(),
                 continuation: None,
@@ -538,6 +532,7 @@ mod tests {
             _: &Model,
             _: Option<Uuid>,
             _: bool,
+            _: usize,
         ) -> Outcome<Vec<Message>> {
             let (release, finished) = oneshot::channel();
             self.started.send(release).unwrap();
@@ -713,6 +708,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_endpoints_enforce_the_configured_reasoning_efforts() -> anyhow::Result<()> {
+        let mut connection = Connection::new(ProviderMethod::Codex);
+        connection.exposed = true;
+        connection.models.push(Model {
+            id: "test-model".into(),
+            name: "Test model".into(),
+            reasoning_efforts: vec!["low".into()],
+            default_reasoning_effort: Some("low".into()),
+            context_window: 32_000,
+            tools: false,
+            structured_output: false,
+            input_modalities: vec!["text".into()],
+        });
+        let api = Arc::new(Api(InferenceService::new(
+            WireBackend(State {
+                connections: vec![connection],
+                ..State::default()
+            }),
+            CancellationToken::new(),
+        )));
+        for (path, mut payload, effort_key) in [
+            (
+                "/v1/chat/completions",
+                json!({"model":"test-model","messages":[{"role":"user","content":"Hello"}]}),
+                "reasoning_effort",
+            ),
+            (
+                "/v1/responses",
+                json!({"model":"test-model","input":"Hello"}),
+                "reasoning",
+            ),
+        ] {
+            let request = |payload: &Value| {
+                axum::http::Request::post(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+            };
+            let default = dispatch(ExtractState(api.clone()), request(&payload)?).await;
+            assert_eq!(default.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(&to_bytes(default.into_body(), 4096).await?)?;
+            assert_eq!(body["provider_router"]["reasoning_effort"], "low");
+
+            payload[effort_key] = if effort_key == "reasoning" {
+                json!({"effort":"high"})
+            } else {
+                json!("high")
+            };
+            let invalid = dispatch(ExtractState(api.clone()), request(&payload)?).await;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            let body: Value = serde_json::from_slice(&to_bytes(invalid.into_body(), 4096).await?)?;
+            assert_eq!(body["error"]["code"], "EFFORT_UNSUPPORTED");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn responses_accepts_zstd_and_rejects_invalid_frames_and_excess_expansion()
     -> anyhow::Result<()> {
         let json = br#"{"model":"test-model","input":"test"}"#;
@@ -750,7 +801,7 @@ mod tests {
 
         let temp = tempfile::tempdir()?;
         let profile = Profile::open(Some(temp.path().join("profile")))?;
-        let (_, owner_key) = profile.create_client("File owner")?;
+        let (owner, owner_key) = profile.create_client("File owner")?;
         let (_, foreign_key) = profile.create_client("Other client")?;
         profile.update(|state| {
             state.network.browser_origins = vec!["https://client.example".into()];
@@ -758,7 +809,7 @@ mod tests {
         })?;
         let shutdown = CancellationToken::new();
         let api = Arc::new(Api(InferenceService::new(
-            LocalInference::new(profile, shutdown.clone()),
+            LocalInference::new(profile.clone(), shutdown.clone()),
             shutdown.clone(),
         )));
         let upload = |key: &str| {
@@ -852,11 +903,25 @@ mod tests {
         let receipt: Value = serde_json::from_slice(&to_bytes(deleted.into_body(), 4096).await?)?;
         assert_eq!(receipt, json!({"id":id,"object":"file","deleted":true}));
         assert_eq!(
-            dispatch(ExtractState(api), delete(&owner_key)?)
+            dispatch(ExtractState(api.clone()), delete(&owner_key)?)
                 .await
                 .status(),
             StatusCode::NOT_FOUND
         );
+        for key in [&owner_key, &foreign_key] {
+            let response = dispatch(ExtractState(api.clone()), upload(key)?).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let storage = profile.dir.join("files");
+        assert_eq!(std::fs::read_dir(&storage)?.count(), 2);
+        profile.revoke_client(owner)?;
+        assert_eq!(std::fs::read_dir(&storage)?.count(), 1);
+        let revoked = dispatch(ExtractState(api.clone()), get("/v1/files", &owner_key)?).await;
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+        let retained = dispatch(ExtractState(api), get("/v1/files", &foreign_key)?).await;
+        assert_eq!(retained.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&to_bytes(retained.into_body(), 4096).await?)?;
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
         shutdown.cancel();
         Ok(())
     }

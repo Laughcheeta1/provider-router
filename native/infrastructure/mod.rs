@@ -8,6 +8,5 @@ pub mod installer;
 mod network;
 pub mod profile;
 pub mod provider;
-mod signed_files;
 pub mod startup;
 pub mod supervisor;

@@ -16,8 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, platform: linux, arch: x86_64, extension: sh}
-          - {os: ubuntu-24.04-arm, platform: linux, arch: aarch64, extension: sh}
+          - {os: ubuntu-22.04, platform: linux, arch: x86_64, extension: sh}
+          - {os: ubuntu-22.04-arm, platform: linux, arch: aarch64, extension: sh}
           - {os: macos-15-intel, platform: macos, arch: x86_64, extension: pkg}
           - {os: macos-latest, platform: macos, arch: aarch64, extension: pkg}
           - {os: windows-latest, platform: windows, arch: x86_64, extension: exe}

@@ -382,30 +382,70 @@ async fn applies_shared_client_and_network_settings_to_the_running_api() -> Resu
     );
     assert_eq!(check["usage"]["total_tokens"], 0);
 
-    let import = |filename| {
+    let connectivity: Value = client
+        .get(format!("{endpoint}/v1/connectivity"))
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(connectivity["file_references"], true);
+    assert_eq!(connectivity["signed_file_uploads"], false);
+
+    let import = || {
         client
             .post(format!("{endpoint}/v1/files"))
             .header("Content-Type", "multipart/form-data; boundary=router-test")
             .body(format!(
                 concat!(
                     "--router-test\r\ncontent-disposition: form-data; name=\"purpose\"\r\n\r\nuser_data\r\n",
-                    "--router-test\r\ncontent-disposition: form-data; name=\"file_url\"\r\n\r\nhttps://127.0.0.1/bucket/note.txt\r\n",
-                    "--router-test\r\ncontent-disposition: form-data; name=\"filename\"\r\n\r\n{}\r\n",
+                    "--router-test\r\ncontent-disposition: form-data; name=\"file_url\"\r\n\r\nhttps://storage.example/note.txt?signature=test\r\n",
+                    "--router-test\r\ncontent-disposition: form-data; name=\"filename\"\r\n\r\nnote.txt\r\n",
                     "--router-test\r\ncontent-disposition: form-data; name=\"sha256\"\r\n\r\n{}\r\n",
                     "--router-test--\r\n",
                 ),
-                filename,
                 "ab".repeat(32),
             ))
     };
-    assert_eq!(import("note.txt").send().await?.status(), 401);
-    for (filename, code) in [
-        ("archive.zip", "invalid_file_format"),
-        ("note.txt", "FILE_URL_INVALID"),
+    assert_eq!(import().send().await?.status(), 401);
+    let rejected = import().bearer_auth(token).send().await?;
+    assert_eq!(rejected.status(), 400);
+    assert_eq!(
+        rejected.json::<Value>().await?["error"]["code"],
+        "INVALID_REQUEST"
+    );
+    for (path, payload) in [
+        (
+            "responses",
+            serde_json::json!({
+                "model":"synthetic",
+                "input":[{"role":"user","content":[{
+                    "type":"input_file","file_url":"https://storage.example/note.txt"
+                }]}]
+            }),
+        ),
+        (
+            "inference",
+            serde_json::json!({
+                "model":"synthetic","connection_id":provider["id"],"request_id":uuid::Uuid::now_v7(),
+                "messages":[{"role":"user","content":[{
+                    "type":"file","file":{"file_url":"https://storage.example/note.txt?signature=test"}
+                }]}]
+            }),
+        ),
     ] {
-        let rejected = import(filename).bearer_auth(token).send().await?;
+        let rejected = client
+            .post(format!("{endpoint}/v1/{path}"))
+            .bearer_auth(token)
+            .json(&payload)
+            .send()
+            .await?;
         assert_eq!(rejected.status(), 400);
-        assert_eq!(rejected.json::<Value>().await?["error"]["code"], code);
+        assert_eq!(
+            rejected.json::<Value>().await?["error"]["code"],
+            "INVALID_REQUEST"
+        );
     }
     assert!(!profile.join("files").exists());
 

@@ -10,7 +10,11 @@ Download the installer from your version's GitHub Release. Choose `x86_64` for a
 | macOS | Open `provider-router-macos-<arch>.pkg`. | Open **Provider Router.command** in the Applications folder inside your home directory. |
 | Linux | From the download directory, run `bash provider-router-linux-<arch>.sh`. | Run `~/.local/bin/provider-router` in your terminal. |
 
+The Linux installer requires glibc 2.35 or later, as provided by Ubuntu 22.04 and Debian 12.
+
 Run a newer installer to upgrade. It preserves your profile and startup choice. If the router is running, the installer stops it before replacing the executable and starts it again afterward. Finish active requests before installing an upgrade.
+
+Run `provider-router --uninstall` to remove the executable and stop and unregister each profile using it. Profile data is retained by default. Use `--data-dir DIRECTORY --uninstall --delete-user-data` to also delete Router data from the selected profile.
 
 ## Set up a provider
 

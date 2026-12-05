@@ -7,20 +7,16 @@ use uuid::Uuid;
 pub const MAX_UPLOAD_FILE_BYTES: usize = 512_000_000;
 pub const MAX_BATCH_FILE_BYTES: usize = 200_000_000;
 pub const MAX_REQUEST_FILE_BYTES: usize = 50_000_000;
+pub const MAX_IMAGE_REQUEST_BYTES: usize = 512_000_000;
 pub const MIN_EXPIRY_SECONDS: u64 = 3600;
 pub const MAX_EXPIRY_SECONDS: u64 = 30 * 24 * 3600;
 pub const FILE_NOT_FOUND: &str = "FILE_NOT_FOUND";
 
 pub struct Upload {
     pub filename: String,
-    pub source: UploadSource,
+    pub bytes: Vec<u8>,
     pub purpose: Purpose,
     pub expires_after_seconds: Option<u64>,
-}
-
-pub enum UploadSource {
-    Bytes(Vec<u8>),
-    SignedUrl { url: String, sha256: [u8; 32] },
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -107,6 +103,14 @@ pub fn file_too_large() -> Failure {
         413,
         "file_too_large",
         "The file exceeds the limit for its upload purpose.",
+    )
+}
+
+pub fn body_too_large() -> Failure {
+    Failure::new(
+        413,
+        "request_too_large",
+        "The request exceeds the supported payload size.",
     )
 }
 

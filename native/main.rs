@@ -60,11 +60,8 @@ async fn application() -> Result<()> {
     if cli.uninstall {
         return infrastructure::installer::uninstall_app(profile_dir, cli.delete_user_data).await;
     }
-    // The Windows package uninstaller may run after the public command has removed the profile.
-    if matches!(cli.command, Some(commands::Command::InternalUninstall))
-        && !profile_dir.join("router.json").try_exists()?
-    {
-        return Ok(());
+    if matches!(cli.command, Some(commands::Command::InternalUninstall)) {
+        return infrastructure::installer::uninstall().await;
     }
     let profile = Profile::open(Some(profile_dir))?;
     if !matches!(

@@ -5,7 +5,6 @@ use super::{
     files::{FILE_NOT_FOUND, FileList, FileListQuery, FileObject, Upload, file_key_required},
 };
 use crate::domain::{Connection, Method, Model, State};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -29,6 +28,7 @@ pub trait InferenceBackend: Send + Sync + 'static {
         model: &Model,
         file_owner: Option<Uuid>,
         pdf_only: bool,
+        image_budget: usize,
     ) -> impl Future<Output = Outcome<Vec<Message>>> + Send;
     fn file_references_supported(&self) -> bool {
         false
@@ -150,6 +150,7 @@ impl<B: InferenceBackend> InferenceService<B> {
         mut request: Inference,
         check: bool,
         pdf_only: bool,
+        image_budget: usize,
     ) -> Outcome<Completion> {
         if request.request_id.get_version_num() != 7 || request.connection_id.get_version_num() != 7
         {
@@ -180,7 +181,7 @@ impl<B: InferenceBackend> InferenceService<B> {
             ));
         }
         request.validate(model)?;
-        if !request.public_api && request.reasoning_effort.is_none() {
+        if request.reasoning_effort.is_none() {
             request.reasoning_effort = model
                 .default_reasoning_effort
                 .clone()
@@ -194,23 +195,32 @@ impl<B: InferenceBackend> InferenceService<B> {
                 let messages = std::mem::take(&mut request.messages);
                 request.messages = self
                     .backend
-                    .prepare_documents(messages, model, principal.file_owner(), pdf_only)
+                    .prepare_documents(
+                        messages,
+                        model,
+                        principal.file_owner(),
+                        pdf_only,
+                        image_budget,
+                    )
                     .await?;
             }
             if check {
                 return Ok(Completion {
                     request_id: request.request_id,
-                    content: "Attachments fit the request.".into(),
-                    tool_calls: vec![],
-                    usage: contracts::Usage {
+                    output: contracts::OutputChoice {
+                        content: "Attachments fit the request.".into(),
+                        ..contracts::OutputChoice::default()
+                    },
+                    additional_choices: vec![],
+                    usage: Some(contracts::Usage {
                         input_tokens: 0,
                         output_tokens: 0,
                         cached_input_tokens: None,
                         cache_write_tokens: None,
                         duration_ms: None,
-                    },
+                    }),
                     provider: connection.method.provider().into(),
-                    method: method_name(connection),
+                    method: connection.method,
                     model: request.model,
                     reasoning_effort: None,
                     continuation: None,
@@ -295,13 +305,6 @@ impl Drop for DocumentLease<'_> {
     }
 }
 
-fn method_name(connection: &Connection) -> String {
-    serde_json::to_value(connection.method)
-        .unwrap_or(Value::Null)
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
-}
 pub fn exposed(state: &State) -> impl Iterator<Item = &Connection> {
     state
         .connections

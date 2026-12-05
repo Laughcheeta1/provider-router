@@ -362,8 +362,7 @@ impl Updates {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with("router-")
-                    && !name.ends_with(".pin")
+                if downloaded_release_digest(&name).is_some()
                     && !keep.contains(&entry.path())
                     && let Ok(lock) = pin_file(&entry.path())
                     && fs2::FileExt::try_lock_exclusive(&lock).is_ok()
@@ -395,6 +394,60 @@ fn verify_file(path: &Path, expected: &str) -> Result<()> {
     );
     Ok(())
 }
+
+fn downloaded_release_digest(name: &str) -> Option<&str> {
+    let (version, digest) = name
+        .strip_prefix("router-")?
+        .strip_suffix(std::env::consts::EXE_SUFFIX)?
+        .split_once('-')?;
+    version_key(version).ok()?;
+    (digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then_some(digest)
+}
+
+pub(in crate::infrastructure) fn remove_downloaded_releases(profile: &Profile) -> Result<()> {
+    use std::io::ErrorKind;
+
+    let directory = profile.dir.join("updates");
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(digest) = name.to_str().and_then(downloaded_release_digest) else {
+            continue;
+        };
+        let path = entry.path();
+        if !entry.file_type()?.is_file() || verify_file(&path, digest).is_err() {
+            continue;
+        }
+        let pin = pin_file(&path)?;
+        fs2::FileExt::try_lock_exclusive(&pin)
+            .context("Close Provider Router before removing its updates.")?;
+        fs::remove_file(&path)?;
+        drop(pin);
+        let mut lock_name = name;
+        lock_name.push(".pin");
+        fs::remove_file(directory.join(lock_name))?;
+    }
+    let state_path = directory.join("state.json");
+    if fs::symlink_metadata(&state_path).is_ok_and(|info| info.is_file() && info.len() < 4096)
+        && let Ok(data) = fs::read(&state_path)
+        && let Ok(state) = serde_json::from_slice::<State>(&data)
+        && serde_json::to_vec(&state)? == data
+    {
+        fs::remove_file(state_path)?;
+    }
+    Ok(())
+}
+
 pub async fn forward_cli(profile: &Profile) -> Result<()> {
     if cfg!(feature = "manual-installers") {
         return Ok(());

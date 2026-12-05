@@ -1,6 +1,6 @@
 //! Provider-neutral request contracts and validation at the HTTP boundary.
 use super::failure::{Failure, Outcome};
-use crate::domain::{Connection, Model};
+use crate::domain::{Connection, Method, Model};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -115,6 +115,14 @@ pub enum Content {
     #[default]
     Null,
 }
+impl Content {
+    pub fn parts(&self) -> &[Part] {
+        match self {
+            Self::Parts(parts) => parts,
+            Self::Text(_) | Self::Null => &[],
+        }
+    }
+}
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Part {
@@ -148,13 +156,6 @@ pub enum Attachment {
     },
     Reference {
         file_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<PdfDetail>,
-    },
-    Remote {
-        file_url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        filename: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<PdfDetail>,
     },
@@ -239,16 +240,45 @@ pub struct Schema {
 #[derive(Deserialize, Serialize)]
 pub struct Completion {
     pub request_id: Uuid,
-    pub content: String,
-    pub tool_calls: Vec<ToolCall>,
-    pub usage: Usage,
+    #[serde(flatten)]
+    pub output: OutputChoice,
+    #[serde(default, skip_serializing)]
+    pub additional_choices: Vec<OutputChoice>,
+    pub usage: Option<Usage>,
     pub provider: String,
-    pub method: String,
+    pub method: Method,
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continuation: Option<Continuation>,
+}
+#[derive(Default, Deserialize, Serialize)]
+pub struct OutputChoice {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing)]
+    pub index: usize,
+    #[serde(default, skip_serializing)]
+    pub finish_reason: Option<FinishReason>,
+    #[serde(default, skip_serializing)]
+    pub logprobs: Option<Value>,
+}
+impl OutputChoice {
+    pub fn finish_reason(&self) -> FinishReason {
+        self.finish_reason.unwrap_or(if self.tool_calls.is_empty() {
+            FinishReason::Stop
+        } else {
+            FinishReason::ToolCalls
+        })
+    }
+}
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    Stop,
+    ToolCalls,
+    Length,
 }
 #[derive(Deserialize, Serialize)]
 pub struct Usage {
@@ -273,14 +303,7 @@ impl Request {
             return Err(Failure::invalid());
         }
         if let Some(effort) = &self.reasoning_effort
-            && if self.public_api {
-                !matches!(
-                    effort.as_str(),
-                    "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-                )
-            } else {
-                !model.reasoning_efforts.contains(effort)
-            }
+            && !model.reasoning_efforts.contains(effort)
         {
             return Err(Failure::bad(
                 "EFFORT_UNSUPPORTED",
@@ -334,9 +357,6 @@ impl Request {
                         } if matches!(message.role, Role::User | Role::Tool) => {
                             super::files::file_uuid(file_id)?;
                         }
-                        Part::File {
-                            file: Attachment::Remote { .. },
-                        } if matches!(message.role, Role::User | Role::Tool) => {}
                         Part::ImageUrl { .. }
                         | Part::InputAudio { .. }
                         | Part::StoredImage { .. }
@@ -411,7 +431,7 @@ impl Request {
     pub fn evaluate(&self, completion: &Completion, connection: &Connection) -> Outcome<()> {
         if completion.request_id != self.request_id
             || completion.model != self.model
-            || completion.method != serde_json::to_value(connection.method).unwrap_or(Value::Null)
+            || completion.method != connection.method
             || completion.provider != connection.method.provider()
         {
             return Err(Failure::provider(
@@ -420,8 +440,8 @@ impl Request {
             ));
         }
         if self.compaction == Some(true) {
-            if completion.content.is_empty()
-                && completion.tool_calls.is_empty()
+            if completion.output.content.is_empty()
+                && completion.output.tool_calls.is_empty()
                 && completion
                     .continuation
                     .as_ref()
@@ -439,13 +459,40 @@ impl Request {
                 "The provider did not return a valid compaction checkpoint.",
             ));
         }
-        if completion.content.trim().is_empty() && completion.tool_calls.is_empty() {
+        self.evaluate_output(&completion.output)?;
+        if self.public_api {
+            if self
+                .provider_options
+                .get("n")
+                .and_then(Value::as_u64)
+                .is_some_and(|count| count != (1 + completion.additional_choices.len()) as u64)
+            {
+                return Err(Failure::provider(
+                    "INVALID_COMPLETION",
+                    "The provider returned a different number of choices than requested.",
+                ));
+            }
+            for choice in &completion.additional_choices {
+                self.evaluate_output(choice)?;
+            }
+        }
+        Ok(())
+    }
+    fn evaluate_output(&self, output: &OutputChoice) -> Outcome<()> {
+        let truncated = output.finish_reason() == FinishReason::Length;
+        if truncated && !self.public_api {
+            return Err(Failure::provider(
+                "INCOMPLETE_COMPLETION",
+                "The provider did not finish the response.",
+            ));
+        }
+        if !truncated && output.content.trim().is_empty() && output.tool_calls.is_empty() {
             return Err(Failure::provider(
                 "EMPTY_COMPLETION",
                 "The provider returned no answer or tool requests.",
             ));
         }
-        if self.parallel_tool_calls == Some(false) && completion.tool_calls.len() > 1 {
+        if self.parallel_tool_calls == Some(false) && output.tool_calls.len() > 1 {
             return Err(Failure::provider(
                 "PARALLEL_TOOLS_UNSUPPORTED",
                 "The provider returned more than one tool call.",
@@ -453,15 +500,15 @@ impl Request {
         }
         let choice = self.tool_choice.as_ref().map(parse_choice).transpose()?;
         match choice {
-            Some(Choice::Required) if completion.tool_calls.is_empty() => {
+            Some(Choice::Required) if !truncated && output.tool_calls.is_empty() => {
                 return Err(Failure::provider(
                     "TOOL_CHOICE_UNFULFILLED",
                     "The provider did not return a required tool call.",
                 ));
             }
             Some(Choice::Named(name))
-                if completion.tool_calls.is_empty()
-                    || completion
+                if (!truncated && output.tool_calls.is_empty())
+                    || output
                         .tool_calls
                         .iter()
                         .any(|call| call.parts().1.name != name) =>
@@ -471,7 +518,7 @@ impl Request {
                     "The provider did not return the selected tool call.",
                 ));
             }
-            Some(Choice::None) if !completion.tool_calls.is_empty() => {
+            Some(Choice::None) if !output.tool_calls.is_empty() => {
                 return Err(Failure::provider(
                     "INVALID_TOOL_CALLS",
                     "The provider returned an unavailable tool.",
@@ -480,7 +527,7 @@ impl Request {
             _ => (),
         }
         let mut ids = HashSet::new();
-        for call in &completion.tool_calls {
+        for call in &output.tool_calls {
             let (id, function) = call.parts();
             if id.is_empty() || !ids.insert(id) {
                 return Err(Failure::provider(
@@ -498,7 +545,8 @@ impl Request {
                         "The provider requested an unavailable tool.",
                     )
                 })?;
-            if tool.function().strict == Some(true)
+            if !truncated
+                && tool.function().strict == Some(true)
                 && !valid_json(&tool.function().parameters, &function.arguments)
             {
                 return Err(Failure::provider(
@@ -507,10 +555,11 @@ impl Request {
                 ));
             }
         }
-        if let Some(Format::JsonSchema { json_schema }) = &self.response_format
+        if !truncated
+            && let Some(Format::JsonSchema { json_schema }) = &self.response_format
             && json_schema.strict == Some(true)
-            && completion.tool_calls.is_empty()
-            && !valid_json(&json_schema.schema, &completion.content)
+            && output.tool_calls.is_empty()
+            && !valid_json(&json_schema.schema, &output.content)
         {
             return Err(Failure::provider(
                 "INVALID_COMPLETION",
@@ -571,5 +620,9 @@ fn valid_json(schema: &Map<String, Value>, instance: &str) -> bool {
     validator(schema).is_some_and(|validator| validator.is_valid(&instance))
 }
 pub fn has_file(message: &Message) -> bool {
-    matches!(&message.content, Content::Parts(parts) if parts.iter().any(|part| matches!(part, Part::File { .. } | Part::StoredImage { .. })))
+    message
+        .content
+        .parts()
+        .iter()
+        .any(|part| matches!(part, Part::File { .. } | Part::StoredImage { .. }))
 }

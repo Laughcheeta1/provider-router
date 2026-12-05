@@ -203,7 +203,7 @@ pub async fn execute(profile: Profile, command: Command) -> Result<()> {
             return crate::infrastructure::installer::install(&profile, &destination).await;
         }
         Command::InternalUninstall => {
-            return crate::infrastructure::installer::uninstall(&profile).await;
+            return crate::infrastructure::installer::uninstall().await;
         }
         Command::Status => status(&profile).await?,
         Command::Stop => {

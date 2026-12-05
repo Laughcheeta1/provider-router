@@ -36,6 +36,7 @@ use std::{
 use tokio::{net::TcpListener, process::Child, sync::RwLock, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 use updates::Updates;
+pub(super) use updates::remove_downloaded_releases;
 pub use updates::{forward_cli, installed_release_version};
 use worker::Proxy;
 pub use worker::serve as serve_worker;
@@ -214,17 +215,23 @@ pub async fn pause_for_installation(profile: &Profile) -> Result<(File, bool)> {
     bail!("Provider Router did not release its runtime lock for the installer.")
 }
 pub async fn serve(profile: Profile, mode: ServeMode) -> Result<()> {
-    let Some(_lock) = daemon_lock(&profile)? else {
-        ensure!(
-            mode != ServeMode::Foreground,
-            "Provider Router is already running for this profile."
-        );
-        return Ok(());
+    let _lock = {
+        let mut installations = super::installation::InstallationProfiles::open()?;
+        let Some(lock) = daemon_lock(&profile)? else {
+            ensure!(
+                mode != ServeMode::Foreground,
+                "Provider Router is already running for this profile."
+            );
+            return Ok(());
+        };
+        if mode == ServeMode::Boot && profile.read()?.startup_mode != StartupMode::Startup {
+            return Ok(());
+        }
+        let executable = installation_executable()?.canonicalize()?;
+        installations.entry(&profile.dir).runtime = Some(executable.into_os_string());
+        installations.save()?;
+        lock
     };
-    let initial = profile.read()?;
-    if mode == ServeMode::Boot && initial.startup_mode != StartupMode::Startup {
-        return Ok(());
-    }
     #[cfg(windows)]
     if mode == ServeMode::Boot {
         detach_startup_console();

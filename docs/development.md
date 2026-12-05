@@ -12,6 +12,8 @@ cargo run --locked
 
 The CI matrix builds and tests on Linux, macOS, and Windows on x64 and ARM64. On Linux, the terminal dashboard can be exercised in WSL and the startup service on an active systemd user manager.
 
+Linux release jobs build and test on Ubuntu 22.04 to keep installer payloads compatible with glibc 2.35. Use that baseline when building Linux downloads locally.
+
 ## Build manual installers
 
 Run the **Provider Router CI** workflow manually to build the six installer candidates and download them from the run's artifacts. For a versioned release, run it from the `v<version>` tag matching `Cargo.toml`. Extract the installer from each artifact ZIP before attaching it to the matching GitHub Release. Release assets use the `provider-router-<platform>-<arch>.<extension>` names listed in [Getting started](getting-started.md).

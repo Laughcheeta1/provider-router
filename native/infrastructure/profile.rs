@@ -136,10 +136,13 @@ impl Profile {
         Ok((id, token))
     }
     pub fn revoke_client(&self, id: Uuid) -> Result<()> {
-        self.update(|state| {
-            state.clients.retain(|client| client.id != id);
-            Ok(())
-        })
+        let _lock = self.write_lock()?;
+        let mut state = self.read_stored()?;
+        state.settings.clients.retain(|client| client.id != id);
+        self.persist(&state)?;
+        super::files::FileStore::remove_uploads(&self.dir, Some(id))
+            .context("The client key was revoked, but its stored files could not be removed. Retry revocation to finish cleanup.")?;
+        Ok(())
     }
     pub fn save_connection(&self, mut connection: Connection, key: Option<&str>) -> Result<()> {
         connection.normalize(cfg!(windows))?;
@@ -216,6 +219,12 @@ impl Profile {
         let key = self.vault_key(create)?;
         Ok(*self.vault.get_or_init(|| key))
     }
+    pub(super) fn continuation_key(&self) -> Result<ring::hmac::Key> {
+        use ring::hmac::{self, HMAC_SHA256};
+        let vault = hmac::Key::new(HMAC_SHA256, &self.unlocked_vault(false)?);
+        let key = hmac::sign(&vault, b"Provider Router OpenRouter continuations v1");
+        Ok(hmac::Key::new(HMAC_SHA256, key.as_ref()))
+    }
     pub(super) fn write_lock(&self) -> Result<File> {
         let file = private_file(&self.dir.join("settings.lock"))?;
         fs2::FileExt::lock_exclusive(&file).context("Could not lock the router settings.")?;
@@ -278,9 +287,12 @@ impl Profile {
             Ok(()) | Err(keyring::Error::NoEntry) => {}
             Err(err) => return Err(err).context("Could not delete the Router vault key."),
         }
+        super::files::FileStore::remove_uploads(&self.dir, None)
+            .context("Could not delete Router uploads.")?;
+        super::supervisor::remove_downloaded_releases(self)
+            .context("Could not delete Router updates.")?;
         for name in ["files", "updates"] {
-            ignore_missing(fs::remove_dir_all(self.dir.join(name)))
-                .with_context(|| format!("Could not delete Router profile data at {name}."))?;
+            remove_empty_directory(&self.dir.join(name))?;
         }
         for name in [
             "router.json",
@@ -296,12 +308,19 @@ impl Profile {
                 .with_context(|| format!("Could not delete Router profile data at {name}."))?;
         }
         // A custom data directory can also contain files belonging to the user.
-        match fs::remove_dir(&self.dir) {
-            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
-            result => {
-                ignore_missing(result).context("Could not remove the Router profile directory.")
-            }
-        }
+        remove_empty_directory(&self.dir).context("Could not remove the Router profile directory.")
+    }
+}
+fn remove_empty_directory(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    match fs::remove_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        result => ignore_missing(result),
     }
 }
 fn ignore_missing(result: io::Result<()>) -> io::Result<()> {

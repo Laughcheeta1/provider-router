@@ -202,6 +202,9 @@ async fn public_uninstall_stops_the_router_and_preserves_profile_data() -> Resul
 
 #[test]
 fn dev_uninstall_can_delete_router_data_from_a_custom_profile() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use uuid::Uuid;
+
     let install = Installation::new()?;
     fs::create_dir_all(install.executable.parent().unwrap())?;
     fs::copy(BIN, &install.executable)?;
@@ -212,7 +215,36 @@ fn dev_uninstall_can_delete_router_data_from_a_custom_profile() -> Result<()> {
             .output()?,
     )?;
     fs::create_dir(install.profile.join("files"))?;
-    fs::write(install.profile.join("files/stored.upload"), b"upload")?;
+    let upload = install
+        .profile
+        .join("files")
+        .join(format!("{}.upload", Uuid::now_v7()));
+    let stored = serde_json::json!({
+        "owner": Uuid::now_v7(),
+        "filename": "attachment.txt",
+        "bytes": 6,
+        "created_at": 1,
+        "expires_at": null,
+    });
+    fs::write(&upload, format!("{stored}\nupload"))?;
+    let notes = install
+        .profile
+        .join("files")
+        .join(format!("{}.upload", Uuid::now_v7()));
+    fs::write(&notes, b"unrelated contents")?;
+    fs::create_dir_all(install.profile.join("updates/notes"))?;
+    fs::write(install.profile.join("updates/notes/plan.txt"), b"keep plan")?;
+    let digest = hex::encode(Sha256::digest(b"downloaded executable"));
+    let update = install
+        .profile
+        .join("updates")
+        .join(format!("router-0.1.1-{digest}"));
+    fs::write(&update, b"downloaded executable")?;
+    let update_state = install.profile.join("updates/state.json");
+    fs::write(
+        &update_state,
+        br#"{"highest":"0.1.1","active":null,"previous":null}"#,
+    )?;
     fs::write(install.profile.join("personal.txt"), b"keep me")?;
 
     let missing_uninstall = install
@@ -229,9 +261,77 @@ fn dev_uninstall_can_delete_router_data_from_a_custom_profile() -> Result<()> {
             .output()?,
     )?;
     assert!(!install.executable.exists());
-    let mut remaining = fs::read_dir(&install.profile)?;
-    assert_eq!(remaining.next().unwrap()?.file_name(), "personal.txt");
-    assert!(remaining.next().is_none());
+    assert!(!install.profile.join("router.json").exists());
+    assert!(!upload.exists());
+    assert!(!update.exists());
+    assert!(!update_state.exists());
+    assert_eq!(fs::read(&notes)?, b"unrelated contents");
+    assert_eq!(
+        fs::read(install.profile.join("updates/notes/plan.txt"))?,
+        b"keep plan"
+    );
+    assert_eq!(fs::read(install.profile.join("personal.txt"))?, b"keep me");
+    Ok(())
+}
+
+#[tokio::test]
+async fn uninstall_stops_every_profile_using_that_executable() -> Result<()> {
+    let install = Installation::new()?;
+    install.set_unused_port()?;
+    success(&install.setup()?)?;
+
+    let mut additional = Installation::new()?;
+    additional.config = install.config.clone();
+    additional.executable = install.executable.clone();
+    additional.set_unused_port()?;
+    success(
+        &additional
+            .command(&install.executable)
+            .args(["startup", "startup"])
+            .output()?,
+    )?;
+
+    let mut other = Installation::new()?;
+    other.config = install.config.clone();
+    other.set_unused_port()?;
+    success(&other.setup()?)?;
+
+    let _first = install.serve()?;
+    let _second = additional.serve()?;
+    let _unrelated = other.serve()?;
+    install.wait_for_endpoint().await?;
+    additional.wait_for_endpoint().await?;
+    let other_endpoint = other.wait_for_endpoint().await?;
+    let first_settings = install.settings()?;
+    let second_settings = additional.settings()?;
+
+    let mut uninstaller = Installation::new()?;
+    uninstaller.config = install.config.clone();
+    success(
+        &uninstaller
+            .command(&install.executable)
+            .arg("--uninstall")
+            .output()?,
+    )?;
+    assert!(!uninstaller.profile.exists());
+    assert!(!install.executable.exists());
+    assert!(install.status()?["endpoint"].is_null());
+    assert!(additional.status()?["endpoint"].is_null());
+    assert_eq!(install.settings()?, first_settings);
+    assert_eq!(additional.settings()?, second_settings);
+    assert_eq!(other.status()?["endpoint"], other_endpoint["endpoint"]);
+    assert!(other.executable.exists());
+
+    let services = install.config.join("systemd/user");
+    assert_eq!(
+        fs::read_dir(services.join("default.target.wants"))?.count(),
+        1
+    );
+    let unit = fs::read_dir(services)?
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_name().to_string_lossy().ends_with(".service"))
+        .unwrap();
+    assert!(fs::read_to_string(unit.path())?.contains(other.executable.to_str().unwrap()));
     Ok(())
 }
 

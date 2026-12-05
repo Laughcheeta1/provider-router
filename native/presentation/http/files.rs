@@ -2,7 +2,7 @@
 
 use crate::application::{
     failure::{Failure, Outcome},
-    files::{MAX_UPLOAD_FILE_BYTES, Purpose, Upload, UploadSource, file_too_large},
+    files::{MAX_UPLOAD_FILE_BYTES, Purpose, Upload, file_too_large},
 };
 use axum::extract::{
     FromRequest, Multipart, Request,
@@ -16,9 +16,6 @@ pub(super) async fn upload(request: Request) -> Outcome<Upload> {
         )
     })?;
     let mut file = None;
-    let mut url = None;
-    let mut filename = None;
-    let mut sha256 = None;
     let mut purpose = None;
     let mut anchor = false;
     let mut expires_after = None;
@@ -35,18 +32,6 @@ pub(super) async fn upload(request: Request) -> Outcome<Upload> {
                     bytes.extend_from_slice(&chunk);
                 }
                 file = Some((filename, bytes));
-            }
-            Some("file_url") if url.is_none() => {
-                url = Some(text_field(field).await?);
-            }
-            Some("filename") if filename.is_none() => {
-                filename = Some(text_field(field).await?);
-            }
-            Some("sha256") if sha256.is_none() => {
-                let mut digest = [0; 32];
-                hex::decode_to_slice(text_field(field).await?, &mut digest)
-                    .map_err(|_| Failure::invalid())?;
-                sha256 = Some(digest);
             }
             Some("purpose") if purpose.is_none() => {
                 let value = text_field(field).await?;
@@ -78,16 +63,10 @@ pub(super) async fn upload(request: Request) -> Outcome<Upload> {
     if anchor != expires_after.is_some() {
         return Err(Failure::invalid());
     }
-    let (filename, source) = match (file, url, filename, sha256) {
-        (Some((filename, bytes)), None, None, None) => (filename, UploadSource::Bytes(bytes)),
-        (None, Some(url), Some(filename), Some(sha256)) => {
-            (filename, UploadSource::SignedUrl { url, sha256 })
-        }
-        _ => return Err(Failure::invalid()),
-    };
+    let (filename, bytes) = file.ok_or_else(Failure::invalid)?;
     Ok(Upload {
         filename,
-        source,
+        bytes,
         purpose,
         expires_after_seconds: expires_after,
     })
@@ -135,35 +114,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_fields_accept_expiry_and_reject_incomplete_or_mixed_parts() {
-        let url = "https://storage.attalid.ai/bucket/object";
-        let digest = "AB".repeat(32);
+    async fn binary_uploads_accept_expiry_and_reject_url_import_fields() {
         let fields = [
             ("purpose", "user_data"),
-            ("file_url", url),
-            ("filename", "note.txt"),
-            ("sha256", &digest),
             ("expires_after[anchor]", "created_at"),
             ("expires_after[seconds]", "864000"),
         ];
-        let result = upload(multipart(&fields, false)).await.unwrap();
+        let result = upload(multipart(&fields, true)).await.unwrap();
         assert_eq!(result.filename, "note.txt");
+        assert_eq!(result.bytes, b"hello");
         assert_eq!(result.expires_after_seconds, Some(864000));
-        assert!(
-            matches!(result.source, UploadSource::SignedUrl { url: actual, sha256 } if actual == url && sha256 == [0xab; 32])
-        );
 
-        let invalid_digest = [
+        let url_fields = [
             ("purpose", "user_data"),
-            ("file_url", url),
+            (
+                "file_url",
+                "https://files.example/note.txt?signature=example",
+            ),
             ("filename", "note.txt"),
-            ("sha256", "abc"),
+            ("sha256", "ab"),
         ];
         for request in [
-            multipart(&fields, true),
-            multipart(&fields[..3], false),
-            multipart(&fields[..5], false),
-            multipart(&invalid_digest, false),
+            multipart(&fields, false),
+            multipart(&fields[..2], true),
+            multipart(&url_fields, false),
+            multipart(&url_fields, true),
         ] {
             assert!(matches!(upload(request).await, Err(error) if error.code == "INVALID_REQUEST"));
         }
