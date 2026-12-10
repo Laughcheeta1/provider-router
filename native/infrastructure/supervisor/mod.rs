@@ -119,7 +119,7 @@ impl ApiListener {
         docker_peers_only: bool,
     ) -> Result<Self> {
         listener.set_nonblocking(true)?;
-        let serving = TcpListener::from_std(listener.try_clone()?)?;
+        let serving = socket_transfer::duplicate_listener(&listener)?;
         let address = listener.local_addr()?;
         let shutdown = CancellationToken::new();
         let routes = proxy.routes();
@@ -305,7 +305,7 @@ async fn serve_generation(
     let resumed = listener.is_some();
     let control_socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     control_socket.set_nonblocking(true)?;
-    let control_listener = TcpListener::from_std(control_socket.try_clone()?)?;
+    let control_listener = socket_transfer::duplicate_listener(&control_socket)?;
     let shutdown = CancellationToken::new();
     let descriptor = Descriptor {
         port: control_listener.local_addr()?.port(),

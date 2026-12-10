@@ -2,6 +2,14 @@
 use anyhow::{Context, Result, ensure};
 use std::{io, net::TcpListener};
 use tokio::process::{Child, Command};
+
+pub(super) fn duplicate_listener(listener: &TcpListener) -> io::Result<tokio::net::TcpListener> {
+    let duplicate = listener.try_clone()?;
+    // Winsock can return a blocking socket when duplicating a nonblocking listener.
+    duplicate.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(duplicate)
+}
+
 #[cfg(unix)]
 pub type SocketOffer = i32;
 #[cfg(windows)]

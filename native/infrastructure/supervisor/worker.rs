@@ -424,7 +424,7 @@ mod tests {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        let public_listener = TcpListener::from_std(listener.try_clone()?)?;
+        let public_listener = socket_transfer::duplicate_listener(&listener)?;
         let executable = std::env::current_exe()?;
         let mut process = Command::new(&executable)
             .args([

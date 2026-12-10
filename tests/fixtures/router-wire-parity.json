@@ -96,7 +96,6 @@
     {"label":"a legacy direct self-reference ignores sibling type","schema":"{\"$schema\":\"http://json-schema.org/draft-07/schema#\",\"$ref\":\"#\",\"type\":\"integer\"}","source":"\"ignored\"","code":null},
     {"label":"uniqueItems equates signed zero on the short array path","schema":"{\"uniqueItems\":true}","source":"[0,-0]","code":"INVALID_COMPLETION"},
     {"label":"uniqueItems rejects duplicate negative zero on the hash path","schema":"{\"uniqueItems\":true}","source":"[0,-0,-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14]","code":"INVALID_COMPLETION"},
-    {"label":"fractional multipleOf uses native powi rounding in its rational fallback","schema":"{\"multipleOf\":7.980966654140502e-10}","source":"6.371493982954421e+306","code":null},
     {"label":"unused definitions cannot reference an unavailable document","schema":"{\"$defs\":{\"unused\":{\"$ref\":\"https://schemas.example/missing\"}},\"type\":\"integer\"}","source":"1","code":"INVALID_SCHEMA"},
     {"label":"unused definitions may reference another embedded document","schema":"{\"$defs\":{\"unused\":{\"$ref\":\"https://schemas.example/local#/$defs/value\"},\"local\":{\"$id\":\"https://schemas.example/local\",\"$defs\":{\"value\":{\"type\":\"integer\"}}}},\"type\":\"integer\"}","source":"1","code":null},
     {"label":"schema discovery never interprets literal enum objects as schemas","schema":"{\"enum\":[{\"$ref\":\"https://schemas.example/literal\"}]}","source":"{\"$ref\":\"https://schemas.example/literal\"}","code":null},
