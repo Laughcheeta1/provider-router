@@ -212,16 +212,21 @@ async fn request(
     }
 }
 fn closed_socket(error: &reqwest::Error) -> bool {
-    std::iter::successors(std::error::Error::source(error), |source| source.source())
-        .filter_map(|source| source.downcast_ref::<io::Error>())
-        .any(|error| {
-            matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-            )
-        })
+    std::iter::successors(std::error::Error::source(error), |source| source.source()).any(
+        |source| {
+            source
+                .downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_incomplete_message)
+                || source.downcast_ref::<io::Error>().is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::BrokenPipe
+                    )
+                })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -229,6 +234,7 @@ mod tests {
     use super::*;
     use crate::infrastructure::profile::{random_token, write_private};
     use axum::{Router, routing::get};
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
     async fn control_endpoint() -> Result<(
         Descriptor,
@@ -268,6 +274,39 @@ mod tests {
         })
         .await
         .context("The control endpoint did not reach the expected number of sessions.")
+    }
+
+    #[tokio::test]
+    async fn status_reports_no_endpoint_when_the_supervisor_closes_before_replying() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let profile = Profile::open(Some(temp.path().join("profile")))?;
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let descriptor = Descriptor {
+            port: listener.local_addr()?.port(),
+            token: random_token(),
+        };
+        write_private(
+            &profile.dir.join(CONTROL_FILE),
+            &serde_json::to_vec(&descriptor)?,
+        )?;
+
+        let close_connection = async {
+            let (stream, _) = listener.accept().await?;
+            let mut lines = BufReader::new(stream).lines();
+            while let Some(header) = lines.next_line().await? {
+                if header.is_empty() {
+                    return Ok(());
+                }
+            }
+            bail!("The status request ended before its headers were complete.");
+        };
+
+        let (status, ()) = time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(status(&profile), close_connection)
+        })
+        .await??;
+        assert!(status.endpoint.is_none());
+        Ok(())
     }
 
     #[tokio::test]

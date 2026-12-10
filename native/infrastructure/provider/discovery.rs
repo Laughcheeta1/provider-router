@@ -259,10 +259,12 @@ async fn wsl_distributions() -> Vec<String> {
         return vec![];
     };
     let text = if output.contains(&0) {
+        let (pairs, _) = output.as_chunks::<2>();
         String::from_utf16_lossy(
-            &output
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            &pairs
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .collect::<Vec<_>>(),
         )
     } else {

@@ -440,7 +440,7 @@ enum CredentialLock {
     #[cfg(windows)]
     Wsl {
         _stdin: tokio::process::ChildStdin,
-        _child: tokio::process::Child,
+        _child: Box<tokio::process::Child>,
     },
 }
 #[cfg(windows)]
@@ -479,7 +479,7 @@ impl WslHome {
         ensure!(&ready == b"ready", storage_locked());
         Ok(CredentialLock::Wsl {
             _stdin: stdin,
-            _child: child,
+            _child: Box::new(child),
         })
     }
 }
