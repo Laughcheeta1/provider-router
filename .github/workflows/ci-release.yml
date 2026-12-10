@@ -2,9 +2,9 @@ name: Provider Router CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [prod]
   push:
-    branches: [main]
+    branches: [prod]
   workflow_dispatch:
 
 permissions:
