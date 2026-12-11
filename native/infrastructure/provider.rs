@@ -245,13 +245,42 @@ fn openrouter_payload(request: &Value) -> Result<Value> {
     if let Some(id) = request.get("session_id") {
         payload["session_id"] = id.clone();
     }
-    let claude = payload["model"]
+    let model_name = payload["model"]
         .as_str()
-        .is_some_and(|model| model.trim_start_matches('~').starts_with("anthropic/"));
-    if claude {
+        .unwrap_or_default()
+        .trim_start_matches('~');
+    let claude = model_name.starts_with("anthropic/");
+    let openai_breakpoints = model_name
+        .strip_prefix("openai/gpt-")
+        .and_then(|version| version.split('-').next())
+        .and_then(|version| {
+            let mut parts = version.split('.');
+            let major = parts.next()?.parse::<u32>().ok()?;
+            let minor = parts
+                .next()
+                .map(str::parse::<u32>)
+                .transpose()
+                .ok()?
+                .unwrap_or(0);
+            Some((major, minor) >= (5, 6))
+        })
+        .unwrap_or(false);
+    let tools = request["tools"]
+        .as_array()
+        .filter(|tools| !tools.is_empty());
+    let automatic_cache = request["session_id"].is_string() || tools.is_some();
+    if claude && automatic_cache {
         payload["cache_control"] = json!({"type": "ephemeral"});
     }
-    let mut remaining_breakpoints = 3; // Reserve one of Claude's four slots for automatic caching.
+    if openai_breakpoints {
+        let mode = if automatic_cache {
+            "implicit"
+        } else {
+            "explicit"
+        };
+        payload["prompt_cache_options"] = json!({"mode": mode});
+    }
+    let mut remaining_breakpoints = 3; // The application leaves one slot available for automatic caching.
     for message in payload["messages"].as_array_mut().into_iter().flatten() {
         let eligible_role = matches!(
             message["role"].as_str(),
@@ -267,7 +296,7 @@ fn openrouter_payload(request: &Value) -> Result<Value> {
                 continue;
             };
             if block.remove("prompt_cache_boundary") == Some(Value::Bool(true))
-                && claude
+                && (claude || openai_breakpoints)
                 && eligible_role
                 && remaining_breakpoints > 0
                 && block
@@ -275,15 +304,19 @@ fn openrouter_payload(request: &Value) -> Result<Value> {
                     .and_then(Value::as_str)
                     .is_some_and(|text| !text.is_empty())
             {
-                block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                if claude {
+                    block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                } else {
+                    block.insert(
+                        "prompt_cache_breakpoint".into(),
+                        json!({"mode": "explicit"}),
+                    );
+                }
                 remaining_breakpoints -= 1;
             }
         }
     }
-    if request["tools"]
-        .as_array()
-        .is_some_and(|tools| !tools.is_empty())
-    {
+    if tools.is_some() {
         payload["tools"] = request["tools"].clone();
     }
     if let Some(effort) = request.get("reasoning_effort") {
@@ -1470,6 +1503,7 @@ mod tests {
     fn openrouter_marks_the_three_stable_claude_prefixes_and_keeps_automatic_caching() {
         let mut request = json!({
             "model":"anthropic/claude-sonnet-5",
+            "session_id":"019a1111-1111-7111-8111-111111111111",
             "messages":[
                 {"role":"system","content":[
                     {"type":"text","text":"Instructions","prompt_cache_boundary":true},
@@ -1500,9 +1534,38 @@ mod tests {
         );
         assert!(!claude.to_string().contains("prompt_cache_boundary"));
 
+        request.as_object_mut().unwrap().remove("session_id");
+        let single_call = openrouter_payload(&request).unwrap();
+        assert!(single_call.get("cache_control").is_none());
+        assert_eq!(
+            single_call["messages"][1]["content"][0]["cache_control"],
+            ephemeral
+        );
+
+        request["model"] = json!("openai/gpt-6-sol");
+        let openai = openrouter_payload(&request).unwrap();
+        assert_eq!(openai["prompt_cache_options"], json!({"mode":"explicit"}));
+        assert_eq!(
+            openai["messages"][1]["content"][0]["prompt_cache_breakpoint"],
+            json!({"mode":"explicit"})
+        );
+        assert!(
+            openai["messages"][2]["content"][0]
+                .get("prompt_cache_breakpoint")
+                .is_none()
+        );
+
+        request["tools"] = json!([{"type":"function","function":{"name":"lookup"}}]);
+        let with_tools = openrouter_payload(&request).unwrap();
+        assert_eq!(
+            with_tools["prompt_cache_options"],
+            json!({"mode":"implicit"})
+        );
+
         request["model"] = json!("google/gemini-3.1-pro-preview");
         let gemini = openrouter_payload(&request).unwrap().to_string();
         assert!(!gemini.contains("cache_control"));
+        assert!(!gemini.contains("prompt_cache_options"));
         assert!(!gemini.contains("prompt_cache_boundary"));
     }
     #[test]
