@@ -16,6 +16,7 @@ pub use discovery::discover;
 use reqwest::{Client, RequestBuilder, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -63,6 +64,7 @@ pub async fn models(
                 client,
                 connection,
                 &format!("/models?client_version={version}"),
+                None,
                 None,
             )
             .await?;
@@ -134,7 +136,14 @@ pub async fn infer(
         Method::Codex => {
             let payload = codex_payload(&serialized)?;
             let started = Instant::now();
-            let response = codex_request(client, connection, "/responses", Some(&payload)).await?;
+            let response = codex_request(
+                client,
+                connection,
+                "/responses",
+                Some(&payload),
+                serialized["session_id"].as_str(),
+            )
+            .await?;
             let completed = completed_response(response).await?;
             let model_duration = started.elapsed();
             (
@@ -523,6 +532,45 @@ fn codex_content(parts: &[Value], text_kind: &str) -> Vec<Value> {
         })
         .collect()
 }
+// Codex rejects explicit breakpoints. Scope the routing hint to marked opening
+// instructions, leaving the session header and all conversation items independent.
+fn codex_cache_key(request: &Value) -> Option<Value> {
+    let mut digest = Sha256::new();
+    for field in ["connection_id", "model", "tools", "response_format"] {
+        digest.update(request[field].to_string());
+    }
+    let mut key = None;
+    for message in request["messages"].as_array()? {
+        if !matches!(
+            message["role"].as_str(),
+            Some("system" | "developer" | "user")
+        ) {
+            break;
+        }
+        digest.update(message["role"].to_string());
+        let Some(parts) = message["content"].as_array() else {
+            if message["role"] == "user" {
+                break;
+            }
+            digest.update(message["content"].to_string());
+            continue;
+        };
+        for part in parts {
+            if part["type"] != "text" {
+                return key;
+            }
+            digest.update(part["text"].to_string());
+            if part["prompt_cache_boundary"] == true {
+                key = Some(json!(format!("{:x}", digest.clone().finalize())));
+            }
+        }
+        if message["role"] == "user" {
+            break;
+        }
+    }
+    key
+}
+
 fn codex_payload(request: &Value) -> Result<Value> {
     let mut input = Vec::new();
     for message in request["messages"].as_array().into_iter().flatten() {
@@ -614,8 +662,8 @@ fn codex_payload(request: &Value) -> Result<Value> {
         "store": false, "stream": true, "tools": tools,
         "include": ["reasoning.encrypted_content"],
     });
-    if let Some(id) = request.get("session_id") {
-        payload["prompt_cache_key"] = id.clone();
+    if let Some(key) = codex_cache_key(request).or_else(|| request.get("session_id").cloned()) {
+        payload["prompt_cache_key"] = key;
     }
     if let Some(effort) = request.get("reasoning_effort") {
         payload["reasoning"] = json!({"effort": effort, "summary": "auto"});
@@ -709,6 +757,7 @@ async fn codex_request(
     connection: &Connection,
     route: &str,
     payload: Option<&Value>,
+    session_id: Option<&str>,
 ) -> Result<Response> {
     let home = codex_auth::CredentialHome::for_connection(connection).await?;
     let mut rejected = None;
@@ -732,7 +781,7 @@ async fn codex_request(
             request = request.header("ChatGPT-Account-ID", account);
         }
         // Codex subscription cache affinity uses the Responses session header.
-        if let Some(session_id) = payload.and_then(|body| body["prompt_cache_key"].as_str()) {
+        if let Some(session_id) = session_id {
             request = request.header("session-id", session_id);
         }
         let response = request.send().await.map_err(|_| unavailable())?;
@@ -1470,6 +1519,34 @@ mod tests {
             assert_eq!((error.status, error.code), (status, code));
         }
     }
+    #[test]
+    fn codex_affinity_tracks_marked_prefix_across_sessions_and_tool_rounds() {
+        let mut request = json!({"model":"test","session_id":"first","messages":[
+            {"role":"system","content":[{"type":"text","text":"stable","prompt_cache_boundary":true},
+                                       {"type":"text","text":"changing"}]},
+            {"role":"user","content":"document"}
+        ]});
+        let key = |r: &Value| codex_payload(r).unwrap()["prompt_cache_key"].clone();
+        let original = key(&request);
+        assert_eq!(original.as_str().unwrap().len(), 64);
+        request["session_id"] = json!("second");
+        request["messages"][0]["content"][1]["text"] = json!("new");
+        request["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"tool","tool_call_id":"id","content":"result"}));
+        assert_eq!(key(&request), original);
+        let mut other = request.clone();
+        other["tools"] = json!([{"function":{"name":"another_tool"}}]);
+        assert_ne!(key(&other), original);
+        request["messages"][0]["content"][0]["text"] = json!("different");
+        assert_ne!(key(&request), original);
+        request["messages"][0]["content"][0]["prompt_cache_boundary"] = json!(false);
+        assert_eq!(key(&request), "second");
+        request.as_object_mut().unwrap().remove("session_id");
+        assert!(key(&request).is_null());
+    }
+
     #[test]
     fn codex_payload_carries_images_tool_calls_and_structured_response() {
         let request = json!({
