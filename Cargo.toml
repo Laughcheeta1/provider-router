@@ -1,6 +1,6 @@
 [package]
 name = "provider-router"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -28,6 +28,7 @@ clap = { version = "4.5", features = ["derive"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
 csv = "1"
 dirs = "6"
+encoding_rs = "0.8"
 fs2 = "0.4"
 futures-util = "0.3"
 hayro = "0.9"
@@ -36,6 +37,7 @@ http-body-util = "0.1"
 hyper = "1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ironcalc_base = "0.9.1"
 jsonschema = { version = "0.30", default-features = false }
 lopdf = { version = "0.42", default-features = false }
 office_oxide = { version = "0.1.17", default-features = false }

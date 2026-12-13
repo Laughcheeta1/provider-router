@@ -131,7 +131,7 @@ impl FileStore {
         }
         dir.create(&self.0).map_err(|_| storage_unavailable())?;
         let id = Uuid::now_v7();
-        let created_at = now();
+        let created_at = id.get_timestamp().expect("UUIDv7 timestamp").to_unix().0;
         let record = StoredFile {
             owner,
             filename,
@@ -161,56 +161,57 @@ impl FileStore {
             return Err(Failure::invalid());
         }
         let cursor = query.after.as_deref().map(file_uuid).transpose()?;
-        let mut files = Vec::new();
+        let ascending = matches!(query.order, Some(FileOrder::Asc));
+        let matches_purpose =
+            |record: &StoredFile| query.purpose.is_none_or(|p| p == record.purpose);
+        if let Some(id) = cursor {
+            let (record, _) = self.open_owned(owner, id)?;
+            if !matches_purpose(&record) {
+                return Err(file_not_found());
+            }
+        }
+
+        // UUIDv7 names already order uploads by creation time with the ID as tie-breaker.
+        // Only read headers until one additional visible file establishes has_more.
+        let mut ids = Vec::new();
         match fs::read_dir(&self.0) {
             Ok(entries) => {
                 for entry in entries {
-                    let entry = entry.map_err(file_io)?;
-                    let path = entry.path();
-                    let Some(id) = path
-                        .file_stem()
-                        .filter(|_| path.extension().is_some_and(|ext| ext == "upload"))
-                        .and_then(|stem| stem.to_str())
-                        .and_then(|stem| Uuid::parse_str(stem).ok())
-                    else {
-                        continue;
-                    };
-                    match self.open_owned(owner, id) {
-                        Ok((record, _))
-                            if query
-                                .purpose
-                                .is_none_or(|purpose| purpose == record.purpose) =>
-                        {
-                            files.push((record.created_at, id, record));
-                        }
-                        Ok(_) => {}
-                        Err(error) if error.status == 404 => {}
-                        Err(error) => return Err(error),
+                    let name = entry.map_err(file_io)?.file_name();
+                    if let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".upload"))
+                        && let Ok(id) = Uuid::parse_str(stem)
+                        && id.get_version_num() == 7
+                        && id.to_string() == stem
+                        && cursor
+                            .is_none_or(|after| if ascending { id > after } else { id < after })
+                    {
+                        ids.push(id);
                     }
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(file_io(error)),
         }
-        files.sort_unstable_by_key(|(created_at, id, _)| (*created_at, *id));
-        if !matches!(query.order, Some(FileOrder::Asc)) {
-            files.reverse();
+        ids.sort_unstable();
+        if !ascending {
+            ids.reverse();
         }
-        let start = match cursor {
-            Some(cursor) => files
-                .iter()
-                .position(|(_, id, _)| *id == cursor)
-                .map(|index| index + 1)
-                .ok_or_else(file_not_found)?,
-            None => 0,
-        };
-        let has_more = files.len() - start > limit;
-        let data: Vec<_> = files
-            .into_iter()
-            .skip(start)
-            .take(limit)
-            .map(|(_, id, record)| record.into_object(id))
-            .collect();
+        let mut data = Vec::new();
+        let mut has_more = false;
+        for id in ids {
+            match self.open_owned(owner, id) {
+                Ok((record, _)) if matches_purpose(&record) => {
+                    if data.len() == limit {
+                        has_more = true;
+                        break;
+                    }
+                    data.push(record.into_object(id));
+                }
+                Ok(_) => {}
+                Err(error) if error.status == 404 => {}
+                Err(error) => return Err(error),
+            }
+        }
         Ok(FileList {
             object: "list",
             first_id: data.first().map(|file| file.id.clone()),
@@ -473,6 +474,55 @@ mod tests {
     use super::*;
     use crate::application::contracts::Role;
     use crate::domain::Model;
+
+    #[test]
+    fn file_pages_skip_foreign_and_filtered_uploads_and_validate_the_cursor() -> anyhow::Result<()>
+    {
+        let profile = tempfile::tempdir()?;
+        let files = FileStore(profile.path().join("files"));
+        let owner = Uuid::now_v7();
+        let upload = |client, purpose| {
+            files
+                .upload(
+                    client,
+                    "sample.jsonl".into(),
+                    b"{}\n".to_vec(),
+                    purpose,
+                    None,
+                )
+                .unwrap()
+                .id
+        };
+        let first = upload(owner, Purpose::UserData);
+        let foreign = upload(Uuid::now_v7(), Purpose::UserData);
+        let other = upload(owner, Purpose::Batch);
+        let last = upload(owner, Purpose::UserData);
+        let page = |after, order| {
+            files.list(
+                owner,
+                FileListQuery {
+                    after,
+                    order,
+                    limit: Some(1),
+                    purpose: Some(Purpose::UserData),
+                },
+            )
+        };
+        let newest = page(None, None).unwrap();
+        assert_eq!(newest.first_id.as_ref(), Some(&last));
+        assert!(newest.has_more);
+        let older = page(newest.last_id, None).unwrap();
+        assert_eq!(older.last_id.as_ref(), Some(&first));
+        assert!(!older.has_more);
+        let ascending = page(Some(first.clone()), Some(FileOrder::Asc)).unwrap();
+        assert_eq!(ascending.first_id, Some(last));
+        assert!(!ascending.has_more);
+        files.delete(owner, file_uuid(&first).unwrap()).unwrap();
+        for invalid in [first, foreign, other] {
+            assert_eq!(page(Some(invalid), None).err().unwrap().status, 404);
+        }
+        Ok(())
+    }
 
     #[test]
     fn retained_file_references_keep_their_content_and_expire() -> anyhow::Result<()> {

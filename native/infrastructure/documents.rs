@@ -1,4 +1,5 @@
 //! Bounded native extraction of inline documents into text and visual input parts.
+mod excel;
 mod office;
 mod pdf;
 use crate::{
@@ -106,7 +107,7 @@ pub(super) fn prepare(mut messages: Vec<Message>, model: &Model) -> Outcome<Vec<
             let mut content = match kind.as_str() {
                 "pdf" => pdf::render(bytes, detail)?,
                 "docx" => vec![text(office::docx(&bytes)?)],
-                "xlsx" => vec![text(office::xlsx(&bytes)?)],
+                "xlsx" | "xlsm" => vec![text(office::xlsx(&bytes)?)],
                 "xla" | "xlb" | "xlc" | "xlm" | "xls" | "xlt" | "xlw" => {
                     vec![text(office::spreadsheet(&bytes)?)]
                 }
@@ -169,7 +170,7 @@ pub(super) fn unsupported_file_type() -> Failure {
 fn supported_extension(filename: &str) -> Option<String> {
     let extension = extension(filename);
     const EXTENSIONS: &str =
-        "pdf docx xlsx doc dot pot ppa pps ppt pwz wiz rtf pptx odt csv tsv iif
+        "pdf docx xlsx xlsm doc dot pot ppa pps ppt pwz wiz rtf pptx odt csv tsv iif
         xla xlb xlc xlm xls xlt xlw asm bat c cc conf cpp css cxx def dic eml h hh htm html ics ifb
         in js json ksh list log markdown md mht mhtml mime mjs nws pl py rst s sql srt text txt
         vcf vtt xml";
@@ -185,6 +186,7 @@ fn mime_extension(mime: &str) -> Option<&'static str> {
         "application/pdf" => "pdf",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-excel.sheet.macroenabled.12" => "xlsm",
         "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
         "application/vnd.ms-excel" => "xls",
         "application/msword" => "doc",
@@ -262,7 +264,17 @@ fn invalid_base64() -> Failure {
 }
 
 fn read_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+    if let Some((encoding, prefix)) = encoding_rs::Encoding::for_bom(bytes) {
+        return encoding.decode_without_bom_handling(&bytes[prefix..]).0;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(_) => {
+            encoding_rs::WINDOWS_1252
+                .decode_without_bom_handling(bytes)
+                .0
+        }
+    }
 }
 fn text(text: String) -> Part {
     Part::Text {
@@ -360,7 +372,84 @@ mod tests {
         );
     }
     #[test]
-    fn workbook_preserves_coordinates_cached_values_and_formulas() {
+    fn tabular_exports_keep_accents_currency_and_row_boundaries() {
+        let source = "Ciudad\tCosto\r\nBogotá\t€125\r\n";
+        let mut little = vec![0xff, 0xfe];
+        let mut big = vec![0xfe, 0xff];
+        for word in source.encode_utf16() {
+            little.extend(word.to_le_bytes());
+            big.extend(word.to_be_bytes());
+        }
+        for data in [
+            source.as_bytes(),
+            b"Ciudad\tCosto\r\nBogot\xe1\t\x80125\r\n",
+            &little,
+            &big,
+        ] {
+            assert_eq!(
+                office::csv(data, b'\t').unwrap(),
+                "Row | A | B\n1 | Ciudad | Costo\n2 | Bogotá | €125"
+            );
+        }
+    }
+
+    #[test]
+    fn open_document_preserves_section_and_field_boundaries() -> anyhow::Result<()> {
+        use std::io::{Cursor, Write};
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("content.xml", zip::write::SimpleFileOptions::default())?;
+        zip.write_all(br#"<doc xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+            <text:h>Rejected orders</text:h><text:p>PO-354<text:tab/>$125</text:p>
+            <text:h>Approved orders</text:h><text:p>PO-355<text:s text:c="2"/>$250<text:line-break/>Paid</text:p>
+        </doc>"#)?;
+        let data = zip.finish()?.into_inner();
+        assert_eq!(
+            office::open_document(&data).unwrap(),
+            "Rejected orders\nPO-354\t$125\nApproved orders\nPO-355  $250\nPaid\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recalculation_replaces_stale_cache_and_labels_unsupported_and_failed_formulas()
+    -> anyhow::Result<()> {
+        use std::io::{Cursor, Write};
+        let mut original = zip::ZipArchive::new(Cursor::new(include_bytes!(
+            "../../tests/fixtures/attachment-workbook.xlsx"
+        )))?;
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..original.len() {
+            let mut file = original.by_index(i)?;
+            zip.start_file(file.name(), zip::write::SimpleFileOptions::default())?;
+            if file.name() == "xl/worksheets/sheet1.xml" {
+                zip.write_all(br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+                    <row r="1"><c r="A1"><f>'Notes'!A1001*2</f><v>42</v></c><c r="B1"><f>SUM(A1,5)</f></c></row>
+                    <row r="2"><c r="A2"><f>1/0</f></c><c r="B2"><f>CUSTOMFUNC(A1)</f><v>88</v></c></row>
+                    </sheetData></worksheet>"#)?;
+            } else if file.name() == "xl/worksheets/sheet2.xml" {
+                zip.write_all(br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+                    <row r="1001"><c r="A1001"><v>150</v></c></row></sheetData></worksheet>"#)?;
+            } else {
+                io::copy(&mut file, &mut zip)?;
+            }
+        }
+        let data = zip.finish()?.into_inner();
+        let output = office::xlsx(&data).unwrap();
+        assert!(output.contains("1 | 300 | 305"), "{output}");
+        assert!(!output.contains("42") && !output.contains("1001 |"));
+        assert!(
+            output.contains("[Unresolved formula Dispatch!A2: #DIV/0!]"),
+            "{output}"
+        );
+        assert!(
+            output.contains("[Unresolved formula Dispatch!B2:") && output.contains("[cached: 88]"),
+            "{output}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workbook_preserves_coordinates_and_shows_calculated_values_and_formulas() {
         let messages = fixture(
             "measurements.xlsx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -373,8 +462,8 @@ mod tests {
         for line in [
             "Sheet: Dispatch",
             "Row | A | B | C | D | E | F | G",
-            "4 |  | 125 |  | 250 |  |  | ",
-            "5 |  | 75 |  |  |  |  | ",
+            "4 |  | 125 |  | 250 | B4 | 0 | A4",
+            "5 |  | 75 |  | 150 | 2 | 0 | A5",
             "D4:D6 (fill down from D4): =B4*2",
             "D7: =B7*3",
             "D9: =B9*2",
@@ -393,7 +482,7 @@ mod tests {
                 "missing {line:?} in {text}"
             );
         }
-        assert!(!text.contains("\n6 |"));
+        assert!(text.contains("\n6 |  |  |  | 0 |"));
     }
     #[test]
     fn word_preserves_table_text_without_embedded_images() {

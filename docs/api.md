@@ -115,9 +115,13 @@ Send a Chat Completions request body with the intended model and attachments to 
 
 Send inline data as a filename and base64, either bare or in a data URL. Chat Completions accepts PDF files. Responses and the Router attachment-check extension accept PDF, Word, OpenDocument Text, PowerPoint, Excel, CSV, TSV, IIF, and supported text and source code formats. Plain ZIP attachments are rejected.
 
-The Router extracts documents locally at the position of each file part. PDFs contribute available text and a rendered image per page. Select a vision-capable model for PDFs. Responses PDF `detail` can be `auto`, `low`, or `high`. Non-PDF documents contribute text. Spreadsheet processing includes up to the first 1,000 rows per sheet and renders stored cell values and supported formula text.
+The Router extracts documents locally at the position of each file part. PDFs contribute available text and a rendered image per page. Select a vision-capable model for PDFs. Responses PDF `detail` can be `auto`, `low`, or `high`. Non-PDF documents contribute text.
 
-Every inference input file must be under 50 MB (50,000,000 bytes) and the combined original size may be up to 50 MB across inline, remote, and stored files. The provider applies its model context limit to processed inputs. Office DOCX and XLSX archives retain the 2,048-entry and 64 MiB expansion guards.
+Excel extraction displays up to the first 1,000 rows of each sheet, followed by formula text. The built-in calculation engine recalculates supported formulas locally before rendering their values. Formulas can reference other sheets and rows beyond the display limit. The Router does not run macros or fetch linked workbooks.
+
+When the engine cannot resolve a formula, the cell shows its address and the error, for example `[Unresolved formula Plan!C4: #DIV/0!]`. If the workbook also contains a saved result, the Router labels it separately as `[cached: 42]`. That value may be out of date.
+
+Every inference input file must be under 50 MB (50,000,000 bytes) and the combined original size may be up to 50 MB across inline, remote, and stored files. The provider applies its model context limit to processed inputs. DOCX, ODT, XLSX and XLSM archives have a 2,048-entry limit and a 64 MiB expansion limit.
 
 | Error code | HTTP status | Meaning |
 | --- | --- | --- |
@@ -171,7 +175,7 @@ The versioned extension `POST /v1/inference` accepts an explicit UUIDv7 request 
 
 The native response can include `continuation` with its `connection_id`, selected `model` and provider-owned `state`. Add that complete object to the corresponding assistant message on the next request, followed by any matching tool results. Codex state contains the ordered Responses items. Router authenticates OpenRouter state, including the assistant message and resolved upstream route. Replay it unchanged. An optional UUIDv7 `session_id` groups related requests for the provider's cache routing. Usage includes `cached_input_tokens` and `cache_write_tokens` when the provider reports them. Native inference includes the measured upstream request time in `usage.duration_ms`. OpenAI-compatible responses expose the same measurement in `provider_router.model_duration_ms`.
 
-Non-streaming `POST /v1/responses` also returns the continuation under `provider_router.continuation`. An application using this extension can send the complete normalized history as `provider_router_messages` alongside its stateless Responses input.
+Non-streaming `POST /v1/responses` also returns the continuation under `provider_router.continuation`. When an application sends `provider_router_messages`, the Router uses that complete normalized history. Omit duplicate messages and attachments from `input`. A compaction request still sends its trigger in `input`.
 
 Normalized text blocks in either inference extension may include `prompt_cache_boundary: true`. Router uses the first three eligible marked blocks on OpenRouter Claude with the default five-minute lifetime and automatic caching. Codex and other OpenRouter models receive their ordinary text blocks.
 
