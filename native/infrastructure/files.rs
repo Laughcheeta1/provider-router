@@ -272,7 +272,12 @@ impl FileStore {
                 continue;
             };
             for part in parts {
-                if let Part::StoredImage { file_id, detail } = part {
+                if let Part::StoredImage {
+                    file_id,
+                    detail,
+                    prompt_cache_breakpoint,
+                } = part
+                {
                     let owner = owner.ok_or_else(file_key_required)?;
                     let (record, reader) = self.open_owned(owner, file_uuid(file_id)?)?;
                     let (bytes, prefix, url_bytes) =
@@ -285,6 +290,7 @@ impl FileStore {
                     url.push_str(prefix);
                     STANDARD.encode_string(bytes, &mut url);
                     *part = Part::ImageUrl {
+                        prompt_cache_breakpoint: prompt_cache_breakpoint.take(),
                         image_url: Image {
                             url,
                             detail: detail.take(),
@@ -292,7 +298,7 @@ impl FileStore {
                     };
                     continue;
                 }
-                let Part::File { file } = part else {
+                let Part::File { file, .. } = part else {
                     continue;
                 };
                 let (file_id, detail) = match file {
@@ -548,6 +554,9 @@ mod tests {
                     prompt_cache_breakpoint: None,
                 },
                 Part::File {
+                    prompt_cache_breakpoint: Some(
+                        serde_json::from_str(r#"{"mode":"explicit","ttl":"12h"}"#).unwrap(),
+                    ),
                     file: Attachment::Reference {
                         file_id: created.id.clone(),
                         detail: None,
@@ -583,6 +592,15 @@ mod tests {
             "Read this from the retained file."
         );
         assert_eq!(first_result[0]["content"][0]["text"], "What is in it?");
+        assert!(
+            first_result[0]["content"][1]
+                .get("prompt_cache_breakpoint")
+                .is_none()
+        );
+        assert_eq!(
+            first_result[0]["content"][2]["prompt_cache_breakpoint"],
+            serde_json::json!({"mode":"explicit","ttl":"12h"})
+        );
         reopened.sweep(created.expires_at.unwrap());
         assert_eq!(
             reopened
@@ -607,10 +625,12 @@ mod tests {
         message.content = Content::Parts(vec![
             Part::StoredImage {
                 file_id: image.id.clone(),
+                prompt_cache_breakpoint: Some(serde_json::from_str(r#"{"mode":"explicit"}"#)?),
                 detail: Some("low".into()),
             },
             Part::StoredImage {
                 file_id: image.id.clone(),
+                prompt_cache_breakpoint: None,
                 detail: None,
             },
         ]);
@@ -624,6 +644,11 @@ mod tests {
             wire["content"][0]["image_url"],
             serde_json::json!({"url":url, "detail":"low"})
         );
+        assert_eq!(
+            wire["content"][0]["prompt_cache_breakpoint"],
+            serde_json::json!({"mode":"explicit"})
+        );
+        assert!(wire["content"][1].get("prompt_cache_breakpoint").is_none());
         assert_eq!(wire["content"][1]["image_url"]["url"], url);
 
         // An attempt to load the first image body would fail because it is truncated.

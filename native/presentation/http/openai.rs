@@ -177,6 +177,7 @@ enum HistoryPart {
         text: String,
     },
     InputFile {
+        prompt_cache_breakpoint: Option<Map<String, Value>>,
         filename: Option<String>,
         file_data: Option<String>,
         file_id: Option<String>,
@@ -186,6 +187,7 @@ enum HistoryPart {
         detail: Option<PdfDetail>,
     },
     InputImage {
+        prompt_cache_breakpoint: Option<Map<String, Value>>,
         image_url: Option<String>,
         file_id: Option<String>,
         detail: Option<String>,
@@ -211,22 +213,31 @@ impl HistoryPart {
                 image_url: Some(url),
                 file_id: None,
                 detail,
+                prompt_cache_breakpoint,
             } => Ok(Part::ImageUrl {
+                prompt_cache_breakpoint,
                 image_url: Image { url, detail },
             }),
             Self::InputImage {
                 file_id: Some(file_id),
                 image_url: None,
                 detail,
-            } => Ok(Part::StoredImage { file_id, detail }),
+                prompt_cache_breakpoint,
+            } => Ok(Part::StoredImage {
+                file_id,
+                detail,
+                prompt_cache_breakpoint,
+            }),
             Self::InputImage { .. } => Err(Failure::invalid()),
             Self::InputFile {
                 filename: Some(filename),
                 file_data: Some(file_data),
                 file_id: None,
                 detail,
+                prompt_cache_breakpoint,
                 ..
             } => Ok(Part::File {
+                prompt_cache_breakpoint,
                 file: Attachment::Inline {
                     filename,
                     file_data,
@@ -238,8 +249,10 @@ impl HistoryPart {
                 file_data: None,
                 file_id: Some(file_id),
                 detail,
+                prompt_cache_breakpoint,
                 ..
             } => Ok(Part::File {
+                prompt_cache_breakpoint,
                 file: Attachment::Reference { file_id, detail },
             }),
             Self::InputFile { .. } => Err(Failure::invalid()),
@@ -1161,6 +1174,65 @@ mod tests {
         );
         responses["session_id"] = json!(Uuid::now_v7());
         assert!(decode(Surface::Responses, responses, &[connection], Uuid::now_v7()).is_err());
+    }
+
+    #[test]
+    fn attachment_cache_boundaries_survive_responses_and_normalized_inputs() {
+        let connection = connection();
+        let file_id = format!("file-{}", Uuid::now_v7());
+        let mark = json!({"mode":"explicit","ttl":"12h"});
+        let url = "data:image/png;base64,AQI=";
+        let input = json!([{"role":"user","content":[
+            {"type":"input_file","filename":"sample.txt","file_data":"SGk=","prompt_cache_breakpoint":mark},
+            {"type":"input_image","image_url":url,"detail":"low","prompt_cache_breakpoint":mark},
+            {"type":"input_file","file_id":file_id,"prompt_cache_breakpoint":mark},
+            {"type":"input_image","file_id":file_id,"detail":"auto","prompt_cache_breakpoint":mark},
+            {"type":"input_text","text":"changing"}
+        ]}]);
+        let normalized = json!([{"role":"user","content":[
+            {"type":"file","file":{"filename":"sample.txt","file_data":"SGk="},"prompt_cache_breakpoint":mark},
+            {"type":"image_url","image_url":{"url":url,"detail":"low"},"prompt_cache_breakpoint":mark},
+            {"type":"file","file":{"file_id":file_id},"prompt_cache_breakpoint":mark},
+            {"type":"stored_image","file_id":file_id,"detail":"auto","prompt_cache_breakpoint":mark},
+            {"type":"text","text":"changing"}
+        ]}]);
+        for (surface, payload) in [
+            (
+                Surface::Responses,
+                json!({"model":"test-model","input":input}),
+            ),
+            (
+                Surface::Responses,
+                json!({"model":"test-model","provider_router_messages":normalized}),
+            ),
+            (
+                Surface::Chat,
+                json!({"model":"test-model","messages":normalized}),
+            ),
+        ] {
+            let parsed = decode(
+                surface,
+                payload,
+                std::slice::from_ref(&connection),
+                Uuid::now_v7(),
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(parsed.request.messages).unwrap(),
+                normalized
+            );
+        }
+        let mut invalid = input;
+        invalid[0]["content"][0]["prompt_cache_breakpoint"] = json!("explicit");
+        assert!(
+            decode(
+                Surface::Responses,
+                json!({"model":"test-model","input":invalid}),
+                &[connection],
+                Uuid::now_v7()
+            )
+            .is_err()
+        );
     }
 
     #[test]

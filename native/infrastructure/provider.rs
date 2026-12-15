@@ -1520,6 +1520,34 @@ mod tests {
     }
 
     #[test]
+    fn media_breakpoints_scope_codex_to_the_marked_image_without_forwarding_controls() {
+        let mut request = json!({"model":"test","messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AQI="},
+                "prompt_cache_breakpoint":{"mode":"explicit","ttl":"12h"}},
+            {"type":"text","text":"assignment one"}
+        ]}]});
+        let codex = codex_payload(&request).unwrap();
+        let openrouter = openrouter_payload(&request).unwrap();
+        assert_eq!(
+            codex["input"][0]["content"][0]["image_url"],
+            "data:image/png;base64,AQI="
+        );
+        assert_eq!(
+            openrouter["messages"][0]["content"][0]["image_url"]["url"],
+            "data:image/png;base64,AQI="
+        );
+        for payload in [&codex, &openrouter] {
+            assert!(!payload.to_string().contains("prompt_cache_breakpoint"));
+        }
+        let scope = &codex["prompt_cache_key"];
+        request["messages"][0]["content"][1]["text"] = json!("assignment two");
+        assert_eq!(&codex_payload(&request).unwrap()["prompt_cache_key"], scope);
+        request["messages"][0]["content"][0]["image_url"]["url"] =
+            json!("data:image/png;base64,AwQ=");
+        assert_ne!(&codex_payload(&request).unwrap()["prompt_cache_key"], scope);
+    }
+
+    #[test]
     fn codex_drops_openai_cache_flags() {
         let payload = codex_payload(
             &json!({"model":"test","messages":[{"role":"user","content":"hi"}],

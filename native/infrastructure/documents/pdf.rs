@@ -143,7 +143,7 @@ mod tests {
                 matches!(&pair[0], Part::Text { text, .. } if text.trim() == format!("PAGE{}", index + 1))
             );
             assert!(
-                matches!(&pair[1], Part::ImageUrl { image_url } if image_url.detail.as_deref() == Some("high"))
+                matches!(&pair[1], Part::ImageUrl { image_url, .. } if image_url.detail.as_deref() == Some("high"))
             );
         }
         Ok(())

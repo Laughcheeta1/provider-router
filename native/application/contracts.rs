@@ -139,9 +139,13 @@ pub enum Part {
     },
     File {
         file: Attachment,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_cache_breakpoint: Option<Map<String, Value>>,
     },
     ImageUrl {
         image_url: Image,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_cache_breakpoint: Option<Map<String, Value>>,
     },
     InputAudio {
         input_audio: Audio,
@@ -149,6 +153,8 @@ pub enum Part {
     StoredImage {
         file_id: String,
         detail: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prompt_cache_breakpoint: Option<Map<String, Value>>,
     },
 }
 #[derive(Clone, Deserialize, Serialize)]
@@ -354,11 +360,13 @@ impl Request {
                                     file_data,
                                     ..
                                 },
+                            ..
                         } if matches!(message.role, Role::User | Role::Tool)
                             && !filename.is_empty()
                             && !file_data.is_empty() => {}
                         Part::File {
                             file: Attachment::Reference { file_id, .. },
+                            ..
                         } if matches!(message.role, Role::User | Role::Tool) => {
                             super::files::file_uuid(file_id)?;
                         }

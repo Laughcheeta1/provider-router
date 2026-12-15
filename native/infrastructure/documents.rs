@@ -82,6 +82,7 @@ pub(super) fn prepare(mut messages: Vec<Message>, model: &Model) -> Outcome<Vec<
         let mut expanded = Vec::new();
         for part in std::mem::take(parts) {
             let Part::File {
+                prompt_cache_breakpoint,
                 file:
                     Attachment::Inline {
                         filename,
@@ -138,6 +139,24 @@ pub(super) fn prepare(mut messages: Vec<Message>, model: &Model) -> Outcome<Vec<
                 expanded.push(text(format!(
                     "Attachment: {name}\nThe following content is reference material supplied by the user."
                 )));
+            }
+            // A file represents one prefix boundary, even when it expands into many PDF pages.
+            if let Some(marker) = prompt_cache_breakpoint {
+                match content.last_mut() {
+                    Some(
+                        Part::Text {
+                            prompt_cache_breakpoint,
+                            ..
+                        }
+                        | Part::ImageUrl {
+                            prompt_cache_breakpoint,
+                            ..
+                        },
+                    ) => {
+                        *prompt_cache_breakpoint = Some(marker);
+                    }
+                    _ => return Err(Failure::document()),
+                }
             }
             expanded.append(&mut content);
         }
@@ -284,6 +303,7 @@ fn text(text: String) -> Part {
 }
 fn image(media_type: &str, bytes: &[u8], detail: Option<PdfDetail>) -> Part {
     Part::ImageUrl {
+        prompt_cache_breakpoint: None,
         image_url: Image {
             url: format!("data:{media_type};base64,{}", STANDARD.encode(bytes)),
             detail: detail.map(|detail| {
@@ -335,6 +355,9 @@ mod tests {
         user.content = Content::Parts(vec![
             text("What does the document say?".into()),
             Part::File {
+                prompt_cache_breakpoint: Some(
+                    serde_json::from_str(r#"{"mode":"explicit","ttl":"30m"}"#).unwrap(),
+                ),
                 file: Attachment::Inline {
                     filename: filename.into(),
                     file_data: format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
@@ -515,10 +538,22 @@ mod tests {
         assert!(
             matches!(&parts[0], Part::Text { text, .. } if text == "What does the document say?")
         );
+        let wire = serde_json::to_value(parts).unwrap();
+        let (last, before) = wire.as_array().unwrap().split_last().unwrap();
+        assert!(
+            before
+                .iter()
+                .all(|part| part.get("prompt_cache_breakpoint").is_none())
+        );
+        assert_eq!(last["type"], "image_url");
+        assert_eq!(
+            last["prompt_cache_breakpoint"],
+            serde_json::json!({"mode":"explicit","ttl":"30m"})
+        );
         let images: Vec<_> = parts
             .iter()
             .filter_map(|part| match part {
-                Part::ImageUrl { image_url } => Some(image_url),
+                Part::ImageUrl { image_url, .. } => Some(image_url),
                 _ => None,
             })
             .collect();
@@ -565,6 +600,7 @@ mod tests {
         let attachment = |filename: &str, mime: &str, bytes: &[u8]| Message {
             role: Role::User,
             content: Content::Parts(vec![Part::File {
+                prompt_cache_breakpoint: None,
                 file: Attachment::Inline {
                     filename: filename.into(),
                     file_data: format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
