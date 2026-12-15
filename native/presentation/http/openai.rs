@@ -70,7 +70,6 @@ struct Responses {
     tool_choice: Option<Value>,
     parallel_tool_calls: Option<bool>,
     provider_router_messages: Option<Vec<Message>>,
-    session_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -172,6 +171,7 @@ enum HistoryContent {
 enum HistoryPart {
     InputText {
         text: String,
+        prompt_cache_breakpoint: Option<Map<String, Value>>,
     },
     OutputText {
         text: String,
@@ -196,9 +196,16 @@ impl HistoryPart {
     fn into_part(self) -> Outcome<Part> {
         // Responses parts accept extension metadata while document sources are exclusive.
         match self {
-            Self::InputText { text } | Self::OutputText { text } => Ok(Part::Text {
+            Self::InputText {
                 text,
-                prompt_cache_boundary: None,
+                prompt_cache_breakpoint,
+            } => Ok(Part::Text {
+                text,
+                prompt_cache_breakpoint,
+            }),
+            Self::OutputText { text } => Ok(Part::Text {
+                text,
+                prompt_cache_breakpoint: None,
             }),
             Self::InputImage {
                 image_url: Some(url),
@@ -240,6 +247,38 @@ impl HistoryPart {
     }
 }
 
+/// OpenAI prompt-cache controls, lifted out of the provider options so providers translate them explicitly.
+struct PromptCache {
+    key: Option<String>,
+    options: Option<Map<String, Value>>,
+    retention: Option<String>,
+}
+
+impl PromptCache {
+    fn take(fields: &mut Map<String, Value>) -> Outcome<Self> {
+        let mut take = |name: &str| fields.remove(name).filter(|value| !value.is_null());
+        let (key, options, retention) = (
+            take("prompt_cache_key"),
+            take("prompt_cache_options"),
+            take("prompt_cache_retention"),
+        );
+        let text = |value: Option<Value>| match value {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err(Failure::invalid()),
+        };
+        Ok(Self {
+            key: text(key)?,
+            options: match options {
+                None => None,
+                Some(Value::Object(options)) => Some(options),
+                Some(_) => return Err(Failure::invalid()),
+            },
+            retention: text(retention)?,
+        })
+    }
+}
+
 pub(super) fn decode(
     surface: Surface,
     mut value: Value,
@@ -248,6 +287,7 @@ pub(super) fn decode(
 ) -> Outcome<OpenAi> {
     let mut provider_options = Map::new();
     let fields = value.as_object_mut().ok_or_else(Failure::invalid)?;
+    let cache = PromptCache::take(fields)?;
     let supported: &[&str] = match surface {
         Surface::Chat => &[
             "max_tokens",
@@ -268,9 +308,6 @@ pub(super) fn decode(
             "user",
             "safety_identifier",
             "service_tier",
-            "prompt_cache_key",
-            "prompt_cache_options",
-            "prompt_cache_retention",
             "moderation",
             "audio",
             "modalities",
@@ -293,9 +330,6 @@ pub(super) fn decode(
             "moderation",
             "access_programs",
             "image",
-            "prompt_cache_key",
-            "prompt_cache_options",
-            "prompt_cache_retention",
             "stream_options",
         ],
     };
@@ -329,7 +363,9 @@ pub(super) fn decode(
                     response_format: input.response_format,
                     tool_choice: input.tool_choice,
                     parallel_tool_calls: input.parallel_tool_calls,
-                    session_id: None,
+                    prompt_cache_key: cache.key,
+                    prompt_cache_options: cache.options,
+                    prompt_cache_retention: cache.retention,
                     compaction: None,
                     provider_options,
                     public_api: true,
@@ -420,7 +456,9 @@ pub(super) fn decode(
                     response_format,
                     tool_choice,
                     parallel_tool_calls: input.parallel_tool_calls,
-                    session_id: input.session_id,
+                    prompt_cache_key: cache.key,
+                    prompt_cache_options: cache.options,
+                    prompt_cache_retention: cache.retention,
                     compaction: compaction.then_some(true),
                     provider_options,
                     public_api: true,
@@ -1064,6 +1102,65 @@ mod tests {
         let mut invalid = request;
         invalid["input"].as_array_mut().unwrap().swap(1, 2);
         assert!(decode(Surface::Responses, invalid, &[connection], Uuid::now_v7()).is_err());
+    }
+
+    #[test]
+    fn openai_prompt_cache_flags_are_accepted_as_sent() {
+        let connection = connection();
+        let breakpoint = json!({"mode":"explicit"});
+        let flags = json!({"prompt_cache_key":"agent","prompt_cache_options":{"mode":"implicit","ttl":"30m"},
+            "prompt_cache_retention":"24h"});
+        let mut responses = json!({"model":"test-model", "input":[
+            {"role":"developer","content":[{"type":"input_text","text":"stable","prompt_cache_breakpoint":breakpoint}]},
+            {"role":"user","content":"question"}
+        ]});
+        let mut chat = json!({"model":"test-model", "messages":[
+            {"role":"system","content":[{"type":"text","text":"stable","prompt_cache_breakpoint":breakpoint}]},
+            {"role":"user","content":"question"}
+        ]});
+        for (surface, payload) in [
+            (Surface::Responses, &mut responses),
+            (Surface::Chat, &mut chat),
+        ] {
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(flags.as_object().unwrap().clone());
+            let parsed = decode(
+                surface,
+                payload.clone(),
+                std::slice::from_ref(&connection),
+                Uuid::now_v7(),
+            )
+            .unwrap();
+            let wire = serde_json::to_value(&parsed.request).unwrap();
+            assert_eq!(
+                wire["messages"][0]["content"][0]["prompt_cache_breakpoint"],
+                breakpoint
+            );
+            for field in [
+                "prompt_cache_key",
+                "prompt_cache_options",
+                "prompt_cache_retention",
+            ] {
+                assert_eq!(wire[field], flags[field]);
+                assert!(wire["provider_options"].get(field).is_none());
+            }
+        }
+
+        let mut invalid = responses.clone();
+        invalid["prompt_cache_options"] = json!("implicit");
+        assert!(
+            decode(
+                Surface::Responses,
+                invalid,
+                std::slice::from_ref(&connection),
+                Uuid::now_v7()
+            )
+            .is_err()
+        );
+        responses["session_id"] = json!(Uuid::now_v7());
+        assert!(decode(Surface::Responses, responses, &[connection], Uuid::now_v7()).is_err());
     }
 
     #[test]

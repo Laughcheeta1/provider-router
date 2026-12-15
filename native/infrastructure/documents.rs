@@ -279,7 +279,7 @@ fn read_text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
 fn text(text: String) -> Part {
     Part::Text {
         text,
-        prompt_cache_boundary: None,
+        prompt_cache_breakpoint: None,
     }
 }
 fn image(media_type: &str, bytes: &[u8], detail: Option<PdfDetail>) -> Part {

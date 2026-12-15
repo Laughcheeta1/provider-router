@@ -141,7 +141,7 @@ pub async fn infer(
                 connection,
                 "/responses",
                 Some(&payload),
-                serialized["session_id"].as_str(),
+                payload["prompt_cache_key"].as_str(),
             )
             .await?;
             let completed = completed_response(response).await?;
@@ -251,80 +251,22 @@ fn openrouter_payload(request: &Value) -> Result<Value> {
         payload["provider"]["only"] = json!([upstream]);
         payload["provider"]["allow_fallbacks"] = json!(false);
     }
-    if let Some(id) = request.get("session_id") {
-        payload["session_id"] = id.clone();
-    }
-    let model_name = payload["model"]
-        .as_str()
-        .unwrap_or_default()
-        .trim_start_matches('~');
-    let claude = model_name.starts_with("anthropic/");
-    let openai_breakpoints = model_name
-        .strip_prefix("openai/gpt-")
-        .and_then(|version| version.split('-').next())
-        .and_then(|version| {
-            let mut parts = version.split('.');
-            let major = parts.next()?.parse::<u32>().ok()?;
-            let minor = parts
-                .next()
-                .map(str::parse::<u32>)
-                .transpose()
-                .ok()?
-                .unwrap_or(0);
-            Some((major, minor) >= (5, 6))
-        })
-        .unwrap_or(false);
-    let tools = request["tools"]
-        .as_array()
-        .filter(|tools| !tools.is_empty());
-    let automatic_cache = request["session_id"].is_string() || tools.is_some();
-    if claude && automatic_cache {
-        payload["cache_control"] = json!({"type": "ephemeral"});
-    }
-    if openai_breakpoints {
-        let mode = if automatic_cache {
-            "implicit"
-        } else {
-            "explicit"
-        };
-        payload["prompt_cache_options"] = json!({"mode": mode});
-    }
-    let mut remaining_breakpoints = 3; // The application leaves one slot available for automatic caching.
+    // OpenRouter caching is not translated: explicit breakpoints are dropped from the blocks.
     for message in payload["messages"].as_array_mut().into_iter().flatten() {
-        let eligible_role = matches!(
-            message["role"].as_str(),
-            Some("system" | "developer" | "user")
-        );
         for part in message
             .get_mut("content")
             .and_then(Value::as_array_mut)
             .into_iter()
             .flatten()
         {
-            let Some(block) = part.as_object_mut() else {
-                continue;
-            };
-            if block.remove("prompt_cache_boundary") == Some(Value::Bool(true))
-                && (claude || openai_breakpoints)
-                && eligible_role
-                && remaining_breakpoints > 0
-                && block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|text| !text.is_empty())
-            {
-                if claude {
-                    block.insert("cache_control".into(), json!({"type": "ephemeral"}));
-                } else {
-                    block.insert(
-                        "prompt_cache_breakpoint".into(),
-                        json!({"mode": "explicit"}),
-                    );
-                }
-                remaining_breakpoints -= 1;
+            if let Some(block) = part.as_object_mut() {
+                block.remove("prompt_cache_breakpoint");
             }
         }
     }
+    let tools = request["tools"]
+        .as_array()
+        .filter(|tools| !tools.is_empty());
     if tools.is_some() {
         payload["tools"] = request["tools"].clone();
     }
@@ -532,43 +474,60 @@ fn codex_content(parts: &[Value], text_kind: &str) -> Vec<Value> {
         })
         .collect()
 }
-// Codex rejects explicit breakpoints. Scope the routing hint to marked opening
-// instructions, leaving the session header and all conversation items independent.
-fn codex_cache_key(request: &Value) -> Option<Value> {
+// The Codex subscription matches cached prefixes only inside one `session-id`, ignoring the
+// OpenAI cache flags. Requests sharing their static opening share one scope, so independent
+// executions reuse its cache while each execution extends its own prefix within it.
+fn codex_cache_scope(request: &Value) -> String {
     let mut digest = Sha256::new();
-    for field in ["connection_id", "model", "tools", "response_format"] {
+    for field in [
+        "connection_id",
+        "model",
+        "tools",
+        "response_format",
+        "prompt_cache_key",
+    ] {
         digest.update(request[field].to_string());
+        digest.update([0]);
     }
-    let mut key = None;
-    for message in request["messages"].as_array()? {
-        if !matches!(
-            message["role"].as_str(),
-            Some("system" | "developer" | "user")
-        ) {
+    let messages = request["messages"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let marked = messages.iter().any(|message| {
+        message["content"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| part.get("prompt_cache_breakpoint").is_some())
+        })
+    });
+    for message in messages {
+        // Without an explicit breakpoint the static opening is the leading instruction run.
+        if !marked && !matches!(message["role"].as_str(), Some("system" | "developer")) {
             break;
         }
         digest.update(message["role"].to_string());
         let Some(parts) = message["content"].as_array() else {
-            if message["role"] == "user" {
-                break;
-            }
-            digest.update(message["content"].to_string());
+            digest.update(message.to_string());
+            digest.update([0]);
             continue;
         };
         for part in parts {
-            if part["type"] != "text" {
-                return key;
-            }
-            digest.update(part["text"].to_string());
-            if part["prompt_cache_boundary"] == true {
-                key = Some(json!(format!("{:x}", digest.clone().finalize())));
+            let mut part = part.clone();
+            let boundary = part
+                .as_object_mut()
+                .and_then(|block| block.remove("prompt_cache_breakpoint"))
+                .is_some();
+            digest.update(part.to_string());
+            digest.update([0]);
+            if boundary {
+                return format!("{:x}", digest.finalize())[..32].to_owned();
             }
         }
-        if message["role"] == "user" {
-            break;
+        for field in ["tool_calls", "tool_call_id", "continuation"] {
+            digest.update(message[field].to_string());
         }
     }
-    key
+    format!("{:x}", digest.finalize())[..32].to_owned()
 }
 
 fn codex_payload(request: &Value) -> Result<Value> {
@@ -662,9 +621,7 @@ fn codex_payload(request: &Value) -> Result<Value> {
         "store": false, "stream": true, "tools": tools,
         "include": ["reasoning.encrypted_content"],
     });
-    if let Some(key) = codex_cache_key(request).or_else(|| request.get("session_id").cloned()) {
-        payload["prompt_cache_key"] = key;
-    }
+    payload["prompt_cache_key"] = json!(codex_cache_scope(request));
     if let Some(effort) = request.get("reasoning_effort") {
         payload["reasoning"] = json!({"effort": effort, "summary": "auto"});
     }
@@ -780,7 +737,7 @@ async fn codex_request(
         if let Some(account) = credentials.account_id {
             request = request.header("ChatGPT-Account-ID", account);
         }
-        // Codex subscription cache affinity uses the Responses session header.
+        // The Codex subscription scopes its prompt cache to the Responses session header.
         if let Some(session_id) = session_id {
             request = request.header("session-id", session_id);
         }
@@ -1520,31 +1477,60 @@ mod tests {
         }
     }
     #[test]
-    fn codex_affinity_tracks_marked_prefix_across_sessions_and_tool_rounds() {
-        let mut request = json!({"model":"test","session_id":"first","messages":[
-            {"role":"system","content":[{"type":"text","text":"stable","prompt_cache_boundary":true},
-                                       {"type":"text","text":"changing"}]},
+    fn codex_cache_scope_is_shared_by_executions_with_the_same_static_opening() {
+        let breakpoint = json!({"mode":"explicit"});
+        let mut request = json!({"connection_id":"connection","model":"test","messages":[
+            {"role":"system","content":[{"type":"text","text":"stable","prompt_cache_breakpoint":breakpoint},
+                                       {"type":"text","text":"changing","prompt_cache_breakpoint":breakpoint}]},
             {"role":"user","content":"document"}
         ]});
-        let key = |r: &Value| codex_payload(r).unwrap()["prompt_cache_key"].clone();
-        let original = key(&request);
-        assert_eq!(original.as_str().unwrap().len(), 64);
-        request["session_id"] = json!("second");
+        let scope = |r: &Value| codex_payload(r).unwrap()["prompt_cache_key"].clone();
+        let original = scope(&request);
+        assert_eq!(original.as_str().unwrap().len(), 32);
+        // Another execution and later tool rounds keep the scope.
         request["messages"][0]["content"][1]["text"] = json!("new");
+        request["messages"][1]["content"] = json!("another document");
         request["messages"]
             .as_array_mut()
             .unwrap()
             .push(json!({"role":"tool","tool_call_id":"id","content":"result"}));
-        assert_eq!(key(&request), original);
-        let mut other = request.clone();
-        other["tools"] = json!([{"function":{"name":"another_tool"}}]);
-        assert_ne!(key(&other), original);
-        request["messages"][0]["content"][0]["text"] = json!("different");
-        assert_ne!(key(&request), original);
-        request["messages"][0]["content"][0]["prompt_cache_boundary"] = json!(false);
-        assert_eq!(key(&request), "second");
-        request.as_object_mut().unwrap().remove("session_id");
-        assert!(key(&request).is_null());
+        assert_eq!(scope(&request), original);
+        for (field, value) in [
+            ("tools", json!([{"function":{"name":"another_tool"}}])),
+            ("model", json!("other")),
+            ("connection_id", json!("other")),
+            ("prompt_cache_key", json!("separate")),
+        ] {
+            let mut other = request.clone();
+            other[field] = value;
+            assert_ne!(scope(&other), original, "{field} must separate scopes");
+        }
+        let mut changed = request.clone();
+        changed["messages"][0]["content"][0]["text"] = json!("different");
+        assert_ne!(scope(&changed), original);
+
+        // Without breakpoints the leading instructions define the opening.
+        let unmarked = json!({"connection_id":"connection","model":"test","messages":[
+            {"role":"system","content":"instructions"},{"role":"user","content":"first"}]});
+        let mut later = unmarked.clone();
+        later["messages"][1]["content"] = json!("second");
+        assert_eq!(scope(&unmarked), scope(&later));
+        let payload = codex_payload(&request).unwrap();
+        assert!(!payload.to_string().contains("prompt_cache_breakpoint"));
+    }
+
+    #[test]
+    fn codex_drops_openai_cache_flags() {
+        let payload = codex_payload(
+            &json!({"model":"test","messages":[{"role":"user","content":"hi"}],
+            "prompt_cache_options":{"mode":"implicit","ttl":"30m"},"prompt_cache_retention":"24h",
+            "prompt_cache_key":"application"}),
+        )
+        .unwrap();
+        for field in ["prompt_cache_options", "prompt_cache_retention"] {
+            assert!(payload.get(field).is_none(), "{field} must not reach Codex");
+        }
+        assert_ne!(payload["prompt_cache_key"], "application");
     }
 
     #[test]
@@ -1552,7 +1538,7 @@ mod tests {
         let request = json!({
             "model": "codex-test",
             "messages": [
-                {"role":"system","content":[{"type":"text","text":"instructions","prompt_cache_boundary":true}]},
+                {"role":"system","content":[{"type":"text","text":"instructions","prompt_cache_breakpoint":{"mode":"explicit"}}]},
                 {"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]},
                 {"role":"assistant","content":null,"tool_calls":[{"id":"call_test","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
                 {"role":"tool","tool_call_id":"call_test","content":"result"},
@@ -1577,73 +1563,32 @@ mod tests {
         assert_eq!(payload["store"], false);
     }
     #[test]
-    fn openrouter_marks_the_three_stable_claude_prefixes_and_keeps_automatic_caching() {
-        let mut request = json!({
-            "model":"anthropic/claude-sonnet-5",
-            "session_id":"019a1111-1111-7111-8111-111111111111",
-            "messages":[
-                {"role":"system","content":[
-                    {"type":"text","text":"Instructions","prompt_cache_boundary":true},
-                    {"type":"text","text":"Skills","prompt_cache_boundary":true}
-                ]},
-                {"role":"user","content":[{"type":"text","text":"Opening","prompt_cache_boundary":true}]},
-                {"role":"user","content":[{"type":"text","text":"Question","prompt_cache_boundary":true}]}
-            ]
-        });
-        let ephemeral = json!({"type":"ephemeral"});
-        let claude = openrouter_payload(&request).unwrap();
-        assert_eq!(claude["cache_control"], ephemeral);
-        assert_eq!(
-            claude["messages"][0]["content"][0]["cache_control"],
-            ephemeral
-        );
-        assert_eq!(
-            claude["messages"][0]["content"][1]["cache_control"],
-            ephemeral
-        );
-        assert_eq!(
-            claude["messages"][1]["content"][0]["cache_control"],
-            ephemeral
-        );
-        assert_eq!(
-            claude["messages"][2]["content"][0],
-            json!({"type":"text","text":"Question"})
-        );
-        assert!(!claude.to_string().contains("prompt_cache_boundary"));
-
-        request.as_object_mut().unwrap().remove("session_id");
-        let single_call = openrouter_payload(&request).unwrap();
-        assert!(single_call.get("cache_control").is_none());
-        assert_eq!(
-            single_call["messages"][1]["content"][0]["cache_control"],
-            ephemeral
-        );
-
-        request["model"] = json!("openai/gpt-6-sol");
-        let openai = openrouter_payload(&request).unwrap();
-        assert_eq!(openai["prompt_cache_options"], json!({"mode":"explicit"}));
-        assert_eq!(
-            openai["messages"][1]["content"][0]["prompt_cache_breakpoint"],
-            json!({"mode":"explicit"})
-        );
-        assert!(
-            openai["messages"][2]["content"][0]
-                .get("prompt_cache_breakpoint")
-                .is_none()
-        );
-
-        request["tools"] = json!([{"type":"function","function":{"name":"lookup"}}]);
-        let with_tools = openrouter_payload(&request).unwrap();
-        assert_eq!(
-            with_tools["prompt_cache_options"],
-            json!({"mode":"implicit"})
-        );
-
-        request["model"] = json!("google/gemini-3.1-pro-preview");
-        let gemini = openrouter_payload(&request).unwrap().to_string();
-        assert!(!gemini.contains("cache_control"));
-        assert!(!gemini.contains("prompt_cache_options"));
-        assert!(!gemini.contains("prompt_cache_boundary"));
+    fn openrouter_drops_openai_cache_flags() {
+        let breakpoint = json!({"mode":"explicit"});
+        for model in [
+            "anthropic/claude-sonnet-5",
+            "openai/gpt-6-sol",
+            "google/gemini-3.1-pro-preview",
+        ] {
+            let payload = openrouter_payload(&json!({
+                "model": model,
+                "prompt_cache_key": "application",
+                "prompt_cache_options": {"mode":"implicit","ttl":"30m"},
+                "prompt_cache_retention": "24h",
+                "tools": [{"type":"function","function":{"name":"lookup"}}],
+                "messages":[{"role":"system","content":[
+                    {"type":"text","text":"Instructions","prompt_cache_breakpoint":breakpoint}]}]
+            }))
+            .unwrap();
+            assert_eq!(
+                payload["messages"][0]["content"][0],
+                json!({"type":"text","text":"Instructions"})
+            );
+            let text = payload.to_string();
+            for flag in ["cache_control", "prompt_cache", "session_id"] {
+                assert!(!text.contains(flag), "{model} must not receive {flag}");
+            }
+        }
     }
     #[test]
     fn codex_compacts_explicitly_and_reuses_the_opaque_result() {
@@ -1747,7 +1692,7 @@ mod tests {
             (usage.cached_input_tokens, usage.cache_write_tokens),
             (Some(7), Some(4))
         );
-        let continuation = openrouter_payload(&json!({"model":"test/model", "session_id":"test-session", "messages":[
+        let continuation = openrouter_payload(&json!({"model":"test/model", "messages":[
             {"role":"assistant","content":"","tool_calls":[tool_call],"continuation":{"state":accepted.state}},
             {"role":"tool","tool_call_id":"call_test","content":"result"},
         ]})).unwrap();
@@ -1759,7 +1704,6 @@ mod tests {
         );
         assert_eq!(continuation["provider"]["only"], json!(["openai"]));
         assert_eq!(continuation["model"], "test/resolved");
-        assert_eq!(continuation["session_id"], "test-session");
     }
     #[test]
     fn openrouter_keeps_secondary_choices_and_partial_answers() {

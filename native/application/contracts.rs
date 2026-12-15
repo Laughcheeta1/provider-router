@@ -22,8 +22,13 @@ pub struct Request {
     pub tool_choice: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
+    /// OpenAI prompt-cache controls, accepted as sent and translated per provider.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<Uuid>,
+    pub prompt_cache_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_options: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_retention: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<bool>,
     #[serde(skip_deserializing, skip_serializing_if = "Map::is_empty")]
@@ -128,8 +133,9 @@ impl Content {
 pub enum Part {
     Text {
         text: String,
+        /// OpenAI explicit prompt-cache breakpoint on this text block.
         #[serde(skip_serializing_if = "Option::is_none")]
-        prompt_cache_boundary: Option<bool>,
+        prompt_cache_breakpoint: Option<Map<String, Value>>,
     },
     File {
         file: Attachment,
@@ -298,7 +304,6 @@ impl Request {
             .any(|id| id.get_version_num() != 7)
             || self.model.is_empty()
             || (self.messages.is_empty() && !self.public_api)
-            || self.session_id.is_some_and(|id| id.get_version_num() != 7)
         {
             return Err(Failure::invalid());
         }
