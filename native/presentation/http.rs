@@ -10,7 +10,7 @@ use crate::{
         },
         inference::{self, InferenceBackend, InferenceService, exposed},
     },
-    domain::{Network, State},
+    domain::{Connection, Network, State},
 };
 use axum::{
     Json, Router,
@@ -198,8 +198,10 @@ impl<B: InferenceBackend> Api<B> {
             return match path {
                 "/v1/connectivity" => {
                     let mut info = health();
-                    let connections = exposed(state).count();
-                    let models: usize = exposed(state)
+                    let resolved = self.0.exposed_connections(state, true).await;
+                    let connections = resolved.len();
+                    let models: usize = resolved
+                        .iter()
                         .map(|connection| connection.models.len())
                         .sum();
                     info["ready"] = json!(models > 0);
@@ -211,10 +213,25 @@ impl<B: InferenceBackend> Api<B> {
                     info["models"] = json!(models);
                     Ok(Json(info).into_response())
                 }
-                "/v1/models" => Ok(Json(models(state)).into_response()),
+                "/v1/models" => {
+                    let resolved = self.0.exposed_connections(state, true).await;
+                    Ok(Json(models(&resolved)).into_response())
+                }
                 "/v1/providers" => {
-                    let providers: Vec<_> = exposed(state).map(|connection| json!({"id":connection.id,"name":connection.name,
-                        "provider":connection.method.provider(),"method":connection.method,"models":connection.models})).collect();
+                    let resolved = self.0.exposed_connections(state, true).await;
+                    let providers: Vec<_> = resolved
+                        .iter()
+                        .map(|connection| {
+                            json!({
+                                "id": connection.id,
+                                "name": connection.name,
+                                "provider": connection.method.provider(),
+                                "method": connection.method,
+                                "expose_all_models": connection.expose_all_models,
+                                "models": connection.models
+                            })
+                        })
+                        .collect();
                     Ok(Json(json!({"protocol_version":1,"providers":providers})).into_response())
                 }
                 _ => Err(Failure::not_found()),
@@ -262,12 +279,20 @@ impl<B: InferenceBackend> Api<B> {
         let (value, body_len) = inference_body(request, surface).await?;
         let (inference, openai) = match surface {
             Some(surface) => {
-                let openai = openai::decode(
-                    surface,
-                    value,
-                    &state.connections,
-                    correlation.unwrap_or_else(Uuid::now_v7),
-                )?;
+                let id = correlation.unwrap_or_else(Uuid::now_v7);
+                let has_dynamic = exposed(state).any(|connection| connection.expose_all_models);
+                let connections = self.0.exposed_connections(state, false).await;
+                let openai = if has_dynamic {
+                    match openai::decode(surface, value.clone(), &connections, id) {
+                        Err(error) if error.code == "MODEL_UNAVAILABLE" => {
+                            let refreshed = self.0.exposed_connections(state, true).await;
+                            openai::decode(surface, value, &refreshed, id)?
+                        }
+                        result => result?,
+                    }
+                } else {
+                    openai::decode(surface, value, &connections, id)?
+                };
                 (openai.request.clone(), Some(openai))
             }
             None => (
@@ -311,8 +336,8 @@ impl<B: InferenceBackend> Api<B> {
         })
     }
 }
-fn models(state: &State) -> Value {
-    let rows: Vec<_> = exposed(state).flat_map(|connection| connection.models.iter().map(|model| {
+fn models(connections: &[Connection]) -> Value {
+    let rows: Vec<_> = connections.iter().flat_map(|connection| connection.models.iter().map(|model| {
         let provider = connection.method.provider();
         json!({"id":format!("{}/{}", connection.id, model.id),"object":"model","created":0,
             "owned_by":if provider == "codex" {"openai"} else {provider},
@@ -978,6 +1003,179 @@ mod tests {
         assert_eq!(cancelled.status(), 499);
         let body: Value = serde_json::from_slice(&to_bytes(cancelled.into_body(), 4096).await?)?;
         assert_eq!(body["error"]["code"], "CANCELLED");
+        Ok(())
+    }
+
+    struct DynamicCatalogBackend {
+        state: Arc<Mutex<State>>,
+        catalog: Arc<Mutex<anyhow::Result<Vec<Model>>>>,
+        fetches: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl InferenceBackend for DynamicCatalogBackend {
+        fn settings(&self) -> anyhow::Result<State> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+        async fn prepare_documents(
+            &self,
+            messages: Vec<Message>,
+            _: &Model,
+            _: Option<Uuid>,
+            _: bool,
+            _: usize,
+        ) -> Outcome<Vec<Message>> {
+            Ok(messages)
+        }
+        async fn catalog(&self, _: &Connection) -> anyhow::Result<Vec<Model>> {
+            self.fetches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &*self.catalog.lock().unwrap() {
+                Ok(models) => Ok(models.clone()),
+                Err(error) => Err(anyhow::anyhow!("{error}")),
+            }
+        }
+        async fn complete(
+            &self,
+            connection: &Connection,
+            request: &Inference,
+        ) -> Outcome<Completion> {
+            Ok(Completion {
+                request_id: request.request_id,
+                output: crate::application::contracts::OutputChoice {
+                    content: "ok".into(),
+                    ..crate::application::contracts::OutputChoice::default()
+                },
+                additional_choices: vec![],
+                usage: Some(crate::application::contracts::Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    cached_input_tokens: None,
+                    cache_write_tokens: None,
+                    duration_ms: None,
+                }),
+                provider: connection.method.provider().into(),
+                method: connection.method,
+                model: request.model.clone(),
+                reasoning_effort: request.reasoning_effort.clone(),
+                continuation: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn expose_all_models_fetches_live_catalog_falls_back_on_error_and_infers_new_models()
+    -> anyhow::Result<()> {
+        let model = |id: &str, efforts: &[&str], default: Option<&str>| Model {
+            id: id.into(),
+            name: id.into(),
+            reasoning_efforts: efforts.iter().map(|s| (*s).to_owned()).collect(),
+            default_reasoning_effort: default.map(str::to_owned),
+            context_window: 128_000,
+            tools: true,
+            structured_output: true,
+            input_modalities: vec!["text".into()],
+        };
+        let mut connection = Connection::new(ProviderMethod::Codex);
+        connection.exposed = true;
+        connection.expose_all_models = true;
+        connection
+            .models
+            .push(model("manual-only", &["low"], Some("low")));
+        let conn_id = connection.id;
+        let state = Arc::new(Mutex::new(State {
+            connections: vec![connection],
+            ..State::default()
+        }));
+        let catalog = Arc::new(Mutex::new(Err(anyhow::anyhow!("upstream offline"))));
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let api = Arc::new(Api(InferenceService::new(
+            DynamicCatalogBackend {
+                state: state.clone(),
+                catalog: catalog.clone(),
+                fetches: fetches.clone(),
+            },
+            CancellationToken::new(),
+        )));
+
+        let get_json = |path: &str| {
+            let api = api.clone();
+            let path = path.to_owned();
+            async move {
+                let response = dispatch(
+                    ExtractState(api),
+                    axum::http::Request::get(&path).body(Body::empty()).unwrap(),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                serde_json::from_slice::<Value>(
+                    &to_bytes(response.into_body(), 16384).await.unwrap(),
+                )
+                .unwrap()
+            }
+        };
+
+        // Cold failure returns 0 models instead of failing the request.
+        let cold = get_json("/v1/models").await;
+        assert_eq!(cold["data"].as_array().unwrap().len(), 0);
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Live catalog returns non-hidden models and includes expose_all_models on /v1/providers.
+        *catalog.lock().unwrap() = Ok(vec![
+            model("gpt-live-1", &["low", "high"], Some("high")),
+            model("gpt-reserve", &["low"], Some("low")),
+        ]);
+        let listed = get_json("/v1/models").await;
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["data"][0]["id"], format!("{conn_id}/gpt-live-1"));
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let providers = get_json("/v1/providers").await;
+        assert_eq!(providers["providers"][0]["expose_all_models"], true);
+        assert_eq!(
+            providers["providers"][0]["models"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Subsequent failure falls back to the last-known cached catalog.
+        *catalog.lock().unwrap() = Err(anyhow::anyhow!("transient outage"));
+        let stale = get_json("/v1/models").await;
+        assert_eq!(stale["data"].as_array().unwrap().len(), 1);
+        assert_eq!(stale["data"][0]["id"], format!("{conn_id}/gpt-live-1"));
+
+        // Newly dropped model is picked up on inference cache miss and uses catalog default effort.
+        *catalog.lock().unwrap() = Ok(vec![
+            model("gpt-live-1", &["low", "high"], Some("high")),
+            model("gpt-brand-new", &["low", "medium", "high"], Some("medium")),
+        ]);
+        let infer_req = axum::http::Request::post("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "gpt-brand-new",
+                    "messages": [{"role": "user", "content": "Hello"}]
+                })
+                .to_string(),
+            ))?;
+        let infer_res = dispatch(ExtractState(api.clone()), infer_req).await;
+        assert_eq!(infer_res.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&to_bytes(infer_res.into_body(), 4096).await?)?;
+        assert_eq!(body["provider_router"]["model"], "gpt-brand-new");
+        assert_eq!(body["provider_router"]["reasoning_effort"], "medium");
+
+        // Disabling expose_all_models restores the preserved manual selection.
+        state.lock().unwrap().connections[0].expose_all_models = false;
+        let restored = get_json("/v1/models").await;
+        assert_eq!(restored["data"].as_array().unwrap().len(), 1);
+        assert_eq!(restored["data"][0]["id"], format!("{conn_id}/manual-only"));
+        let restored_providers = get_json("/v1/providers").await;
+        assert_eq!(
+            restored_providers["providers"][0]["expose_all_models"],
+            false
+        );
         Ok(())
     }
 }

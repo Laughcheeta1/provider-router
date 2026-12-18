@@ -3,7 +3,7 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::hmac;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -30,6 +30,7 @@ use super::{
 pub struct LocalInference {
     profile: Profile,
     http: reqwest::Client,
+    catalog_http: reqwest::Client,
     files: FileStore,
 }
 
@@ -39,10 +40,17 @@ impl LocalInference {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("HTTP client can be configured");
+        let catalog_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("Catalog HTTP client can be configured");
         let files = FileStore::new(&profile.dir, shutdown);
         Self {
             profile,
             http,
+            catalog_http,
             files,
         }
     }
@@ -160,6 +168,11 @@ impl InferenceBackend for LocalInference {
             sign_continuation(signing_key, continuation)?;
         }
         Ok(completion)
+    }
+
+    async fn catalog(&self, connection: &Connection) -> anyhow::Result<Vec<Model>> {
+        let key = self.profile.secret(connection.id)?;
+        provider::models(&self.catalog_http, connection, key.as_deref()).await
     }
 }
 

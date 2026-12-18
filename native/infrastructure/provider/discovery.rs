@@ -55,6 +55,7 @@ async fn candidate(distribution: Option<String>) -> Discovered {
             .map_or_else(|| "Codex".into(), |name| format!("Codex · {name}")),
         method: Method::Codex,
         exposed: false,
+        expose_all_models: false,
         models: vec![],
         codex_home: None,
         executable: None,

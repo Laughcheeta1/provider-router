@@ -95,6 +95,14 @@ pub enum ProviderCommand {
     Disable {
         id: String,
     },
+    /// Expose every model from this provider's live catalog.
+    ExposeAll {
+        id: String,
+    },
+    /// Expose only manually selected models from this provider.
+    ExposeSelected {
+        id: String,
+    },
     Remove {
         id: String,
     },
@@ -319,6 +327,8 @@ async fn providers(profile: &Profile, command: ProviderCommand) -> Result<Value>
         ),
         ProviderCommand::Enable { id } => expose(profile, v7(&id)?, true),
         ProviderCommand::Disable { id } => expose(profile, v7(&id)?, false),
+        ProviderCommand::ExposeAll { id } => expose_all_models(profile, v7(&id)?, true),
+        ProviderCommand::ExposeSelected { id } => expose_all_models(profile, v7(&id)?, false),
         ProviderCommand::Remove { id } => {
             profile.remove_connection(v7(&id)?)?;
             Ok(Value::Null)
@@ -398,6 +408,12 @@ fn change_connection(
 fn expose(profile: &Profile, id: Uuid, exposed: bool) -> Result<Value> {
     management::change_connection(profile, id, |connection| {
         connection.exposed = exposed;
+        json!(connection)
+    })
+}
+fn expose_all_models(profile: &Profile, id: Uuid, expose_all: bool) -> Result<Value> {
+    management::change_connection(profile, id, |connection| {
+        connection.expose_all_models = expose_all;
         json!(connection)
     })
 }

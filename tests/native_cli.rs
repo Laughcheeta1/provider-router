@@ -600,3 +600,41 @@ fn stores_openrouter_credentials_without_printing_or_persisting_plaintext() -> R
     assert!(!std::fs::read_to_string(profile.join("router.json"))?.contains(fake_key));
     Ok(())
 }
+
+#[test]
+fn toggles_expose_all_models_via_cli_while_preserving_selected_models() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let profile = temp.path().join("profile");
+    let added = cli(&profile, &["providers", "add", "codex"])?;
+    let id = added["id"].as_str().unwrap().to_owned();
+    assert_eq!(added["expose_all_models"], false);
+
+    let mut connection = added.clone();
+    connection["models"] = serde_json::json!([{
+        "id": "gpt-manual",
+        "name": "GPT Manual",
+        "reasoning_efforts": ["low"],
+        "default_reasoning_effort": "low",
+        "context_window": 128000,
+        "tools": true,
+        "structured_output": true,
+        "input_modalities": ["text"]
+    }]);
+    apply(
+        &profile,
+        serde_json::json!({
+            "type": "save_connection",
+            "connection": connection,
+            "api_key": null
+        }),
+    )?;
+
+    let all = cli(&profile, &["providers", "expose-all", &id])?;
+    assert_eq!(all["expose_all_models"], true);
+    assert_eq!(all["models"][0]["id"], "gpt-manual");
+
+    let selected = cli(&profile, &["providers", "expose-selected", &id])?;
+    assert_eq!(selected["expose_all_models"], false);
+    assert_eq!(selected["models"][0]["id"], "gpt-manual");
+    Ok(())
+}

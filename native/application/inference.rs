@@ -4,7 +4,8 @@ use super::{
     failure::{Failure, Outcome},
     files::{FILE_NOT_FOUND, FileList, FileListQuery, FileObject, Upload, file_key_required},
 };
-use crate::domain::{Connection, Method, Model, State};
+use crate::domain::{Connection, Method, Model, State, hidden_codex_model};
+use futures_util::future::join_all;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -57,10 +58,18 @@ pub trait InferenceBackend: Send + Sync + 'static {
         connection: &Connection,
         request: &Inference,
     ) -> impl Future<Output = Outcome<Completion>> + Send;
+    fn catalog(
+        &self,
+        connection: &Connection,
+    ) -> impl Future<Output = anyhow::Result<Vec<Model>>> + Send {
+        let models = connection.models.clone();
+        async move { Ok(models) }
+    }
 }
 pub struct InferenceService<B> {
     backend: B,
     registry: Arc<Mutex<Registry>>,
+    catalog_cache: Arc<Mutex<HashMap<Uuid, Vec<Model>>>>,
     documents: DocumentQueue,
     shutdown: CancellationToken,
 }
@@ -69,12 +78,51 @@ impl<B: InferenceBackend> InferenceService<B> {
         Self {
             backend,
             registry: Arc::new(Mutex::new(Registry::default())),
+            catalog_cache: Arc::new(Mutex::new(HashMap::new())),
             documents: DocumentQueue::default(),
             shutdown,
         }
     }
     pub fn snapshot(&self) -> Outcome<State> {
         self.backend.settings().map_err(|_| Failure::settings())
+    }
+    pub async fn exposed_connections(&self, state: &State, refresh: bool) -> Vec<Connection> {
+        join_all(exposed(state).map(|connection| async move {
+            let mut resolved = connection.clone();
+            if resolved.expose_all_models {
+                resolved.models = self.resolve_models(connection, refresh).await;
+            }
+            resolved
+        }))
+        .await
+    }
+    async fn resolve_models(&self, connection: &Connection, force_refresh: bool) -> Vec<Model> {
+        if !connection.expose_all_models {
+            return connection.models.clone();
+        }
+        if !force_refresh
+            && let Ok(cache) = self.catalog_cache.lock()
+            && let Some(models) = cache.get(&connection.id)
+        {
+            return models.clone();
+        }
+        match self.backend.catalog(connection).await {
+            Ok(mut models) => {
+                models.retain(|model| {
+                    connection.method != Method::Codex || !hidden_codex_model(&model.id)
+                });
+                if let Ok(mut cache) = self.catalog_cache.lock() {
+                    cache.insert(connection.id, models.clone());
+                }
+                models
+            }
+            Err(_) => self
+                .catalog_cache
+                .lock()
+                .ok()
+                .and_then(|cache| cache.get(&connection.id).cloned())
+                .unwrap_or_default(),
+        }
     }
     pub fn can_reference_files(&self, principal: Principal) -> bool {
         principal.file_owner().is_some() && self.backend.file_references_supported()
@@ -164,23 +212,42 @@ impl<B: InferenceBackend> InferenceService<B> {
                     "The requested connection is not exposed.",
                 )
             })?;
-        let model = connection
-            .models
-            .iter()
-            .find(|model| model.id == request.model)
-            .ok_or_else(|| {
-                Failure::bad(
-                    "MODEL_UNAVAILABLE",
-                    "The selected model is not exposed by this connection.",
-                )
-            })?;
+        let model = if connection.expose_all_models {
+            let cached = self.resolve_models(connection, false).await;
+            match cached.into_iter().find(|model| model.id == request.model) {
+                Some(model) => model,
+                None => self
+                    .resolve_models(connection, true)
+                    .await
+                    .into_iter()
+                    .find(|model| model.id == request.model)
+                    .ok_or_else(|| {
+                        Failure::bad(
+                            "MODEL_UNAVAILABLE",
+                            "The selected model is not exposed by this connection.",
+                        )
+                    })?,
+            }
+        } else {
+            connection
+                .models
+                .iter()
+                .find(|model| model.id == request.model)
+                .cloned()
+                .ok_or_else(|| {
+                    Failure::bad(
+                        "MODEL_UNAVAILABLE",
+                        "The selected model is not exposed by this connection.",
+                    )
+                })?
+        };
         if request.compaction == Some(true) && (check || connection.method != Method::Codex) {
             return Err(Failure::bad(
                 "COMPACTION_UNSUPPORTED",
                 "Explicit compaction requires a Codex subscription connection.",
             ));
         }
-        request.validate(model)?;
+        request.validate(&model)?;
         if request.reasoning_effort.is_none() {
             request.reasoning_effort = model
                 .default_reasoning_effort
@@ -197,7 +264,7 @@ impl<B: InferenceBackend> InferenceService<B> {
                     .backend
                     .prepare_documents(
                         messages,
-                        model,
+                        &model,
                         principal.file_owner(),
                         pdf_only,
                         image_budget,

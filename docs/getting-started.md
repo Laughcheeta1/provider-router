@@ -20,7 +20,7 @@ Run `provider-router --uninstall` to remove the executable and stop and unregist
 
 1. Open Provider Router using the launcher or command above. Use the arrow keys and Enter or press the letter shown next to an action.
 2. In **Providers**, discover an existing Codex login or add a provider manually. Install and sign in to Codex with `codex login` first. On Windows, choose the native installation or a named WSL distribution. A custom Codex home selects another existing profile. To add OpenRouter, paste your API key into the masked prompt.
-3. Open the provider, choose which models and reasoning efforts to expose, save the selection, and enable the provider. The model catalog comes from the provider.
+3. Open the provider, choose which models and reasoning efforts to expose — or enable **Expose all models** to automatically expose every model from the provider's live catalog (including newly released models) — and enable the provider. You can also toggle this from the CLI with `provider-router providers expose-all <id>` and `provider-router providers expose-selected <id>`. The model catalog comes from the provider.
 4. In **API access**, review the listener address, key requirement, and approved website origins. A new profile listens on `127.0.0.1:47831`. Use **Client keys** to issue a token if you enabled key authentication. Copy the token when it is displayed and share it only with its intended application.
 5. Set your application's OpenAI API base URL to the listener address with `/v1` appended. OpenAI SDK clients can list models with `GET /v1/models` and use the returned model ID directly.
 

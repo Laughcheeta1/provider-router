@@ -32,7 +32,7 @@ Model discovery uses the OpenAI list shape. Every ID qualifies a model with its 
 {"object":"list","data":[{"id":"019a1111-1111-7111-8111-111111111111/gpt-6-luna","object":"model","created":0,"owned_by":"openai"}]}
 ```
 
-The `provider_router` extension on each model contains `connection_id`, `connection_name`, `provider`, `method`, upstream `model`, model `name`, allowed `reasoning_efforts`, `default_reasoning_effort`, `context_window`, `tools`, `structured_output`, and `input_modalities`. Requests can select only an exposed model and an allowed effort. When a request omits effort, Router uses the configured default or the first allowed effort. If the model has no reasoning effort settings, the provider uses its own default.
+The `provider_router` extension on each model contains `connection_id`, `connection_name`, `provider`, `method`, upstream `model`, model `name`, allowed `reasoning_efforts`, `default_reasoning_effort`, `context_window`, `tools`, `structured_output`, and `input_modalities`. Requests can select only an exposed model and an allowed effort. When a request omits effort, Router uses the configured default or the first allowed effort. If the model has no reasoning effort settings, the provider uses its own default. When a connection enables **Expose all models**, Router fetches its live catalog on each model-listing call (falling back to the last-known catalog if the upstream fetch fails) and exposes every model with all reasoning efforts reported by the provider.
 
 An unqualified upstream model ID is accepted only when exactly one exposed connection offers it. Ambiguous IDs are rejected before inference.
 
@@ -136,7 +136,7 @@ Direct image inputs support up to 1,500 images and a 512 MB request payload, wit
 
 ## GET /v1/providers
 
-This extension returns `{"protocol_version":1,"providers":[...]}`. Each provider entry contains `id`, `name`, `provider`, `method` and `models`. A model includes `id`, `name`, `reasoning_efforts`, `default_reasoning_effort`, `context_window`, `tools`, `structured_output` and `input_modalities`. The model's ID in this extension is its upstream ID; `/v1/models` publishes the qualified SDK ID.
+This extension returns `{"protocol_version":1,"providers":[...]}`. Each provider entry contains `id`, `name`, `provider`, `method`, `expose_all_models` and `models`. A model includes `id`, `name`, `reasoning_efforts`, `default_reasoning_effort`, `context_window`, `tools`, `structured_output` and `input_modalities`. The model's ID in this extension is its upstream ID; `/v1/models` publishes the qualified SDK ID.
 
 OpenRouter reasoning choices come from the published model catalog. Codex choices come from the authenticated subscription catalog. Codex inference uses direct subscription HTTP (`codex_http`). The `image` modality indicates support for images extracted from attachments. Codex and OpenRouter determine generation length. Usage reports the actual input and output tokens from the provider.
 

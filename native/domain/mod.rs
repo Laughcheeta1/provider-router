@@ -156,6 +156,8 @@ pub struct Connection {
     pub name: String,
     pub method: Method,
     pub exposed: bool,
+    #[serde(default)]
+    pub expose_all_models: bool,
     pub models: Vec<Model>,
     pub codex_home: Option<PathBuf>,
     pub executable: Option<PathBuf>,
@@ -173,6 +175,7 @@ impl Connection {
             .into(),
             method,
             exposed: false,
+            expose_all_models: false,
             models: Vec::new(),
             codex_home: None,
             executable: None,
@@ -327,5 +330,20 @@ mod tests {
         let encoded = serde_json::to_value(&network).unwrap();
         assert_eq!(encoded["container_bridge_host"], "fd00::1");
         assert_eq!(serde_json::from_value::<Network>(encoded).unwrap(), network);
+    }
+    #[test]
+    fn existing_connections_load_with_expose_all_models_disabled() {
+        let old = serde_json::json!({
+            "id": Uuid::now_v7(),
+            "name": "Codex",
+            "method": "codex_http",
+            "exposed": true,
+            "models": [],
+            "codex_home": null,
+            "executable": null,
+            "wsl_distribution": null
+        });
+        let connection: Connection = serde_json::from_value(old).unwrap();
+        assert!(!connection.expose_all_models);
     }
 }

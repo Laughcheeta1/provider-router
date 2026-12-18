@@ -237,12 +237,13 @@ impl TerminalApp {
                 } else {
                     "Disabled"
                 };
+                let models = if connection.expose_all_models {
+                    "All models".to_owned()
+                } else {
+                    format!("{} selected models", connection.models.len())
+                };
                 Choice::new(
-                    format!(
-                        "{}  ·  {enabled}  ·  {} selected models",
-                        connection.name,
-                        connection.models.len()
-                    ),
+                    format!("{}  ·  {enabled}  ·  {models}", connection.name),
                     ProviderAction::Edit(connection.id),
                 )
             }));
@@ -401,8 +402,17 @@ impl TerminalApp {
                     hint: "Offer this provider's exposed models to clients.",
                 },
                 Entry {
+                    label: "Expose all models".into(),
+                    kind: EntryKind::Toggle(connection.expose_all_models),
+                    hint: "Automatically expose every model from this provider's live catalog.",
+                },
+                Entry {
                     label: "Models".into(),
-                    kind: EntryKind::Open(format!("{} exposed", connection.models.len())),
+                    kind: EntryKind::Open(if connection.expose_all_models {
+                        "All models".to_owned()
+                    } else {
+                        format!("{} exposed", connection.models.len())
+                    }),
                     hint: "Choose the models and thinking efforts clients may use.",
                 },
                 Entry {
@@ -416,6 +426,10 @@ impl TerminalApp {
                 FormPick::Back => return Ok(()),
                 FormPick::Toggle(index) if entries[index].label == "Enabled" => {
                     connection.exposed = !connection.exposed;
+                    self.profile.save_connection(connection, None)
+                }
+                FormPick::Toggle(index) if entries[index].label == "Expose all models" => {
+                    connection.expose_all_models = !connection.expose_all_models;
                     self.profile.save_connection(connection, None)
                 }
                 FormPick::Toggle(_) => continue,
@@ -468,12 +482,21 @@ impl TerminalApp {
                 .message("Models", "The provider returned no models.")
                 .await;
         }
-        let mut selected: BTreeMap<String, Model> = connection
-            .models
-            .iter()
-            .cloned()
-            .map(|model| (model.id.clone(), model))
-            .collect();
+        let mut expose_all = connection.expose_all_models;
+        let mut selected: BTreeMap<String, Model> = if expose_all {
+            available
+                .iter()
+                .cloned()
+                .map(|model| (model.id.clone(), model))
+                .collect()
+        } else {
+            connection
+                .models
+                .iter()
+                .cloned()
+                .map(|model| (model.id.clone(), model))
+                .collect()
+        };
         let title = format!("Models  ·  {}", connection.name);
         let (mut cursor, mut filter) = (0, String::new());
         loop {
@@ -507,11 +530,18 @@ impl TerminalApp {
                     });
                 }
             }
-            let detail = format!(
-                "{} of {} exposed. Changes save as you toggle. Thinking efforts appear beneath each chosen model.",
-                selected.len(),
-                available.len()
-            );
+            let detail = if expose_all {
+                format!(
+                    "All {} models are exposed. Toggle any model or effort to switch to a manual selection.",
+                    available.len()
+                )
+            } else {
+                format!(
+                    "{} of {} exposed. Changes save as you toggle. Thinking efforts appear beneath each chosen model.",
+                    selected.len(),
+                    available.len()
+                )
+            };
             let list = Checklist {
                 title: &title,
                 detail: &detail,
@@ -540,7 +570,9 @@ impl TerminalApp {
                     }
                 }
             }
+            expose_all = false;
             management::change_connection(&self.profile, connection.id, |saved| {
+                saved.expose_all_models = false;
                 saved.models = selected.values().cloned().collect();
             })?;
         }
